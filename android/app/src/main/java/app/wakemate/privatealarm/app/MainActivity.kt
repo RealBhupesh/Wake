@@ -70,7 +70,6 @@ class MainActivity : ComponentActivity() {
                 val viewModel: AppViewModel = viewModel()
                 viewModelRef = viewModel
                 val state by viewModel.state.collectAsState()
-                val scope = androidx.compose.runtime.rememberCoroutineScope()
                 var screen by rememberSaveable { mutableStateOf("home") }
                 var setupDone by rememberSaveable { mutableStateOf(false) }
 
@@ -104,22 +103,7 @@ class MainActivity : ComponentActivity() {
 
                             "settings" -> SettingsScreen(
                                 state = state,
-                                onSave = { days, start, end, timezone, confirmation, repeat, maxRing ->
-                                    scope.launch {
-                                        runCatching {
-                                            application.wakeMate.container.repository.updateWindow(
-                                                allowedDays = days,
-                                                startMinute = start,
-                                                endMinute = end,
-                                                timezone = timezone,
-                                                requireConfirmation = confirmation,
-                                                localRepeatEnabled = repeat,
-                                                maxRingSeconds = maxRing,
-                                            )
-                                        }
-                                        viewModel.syncFromServer()
-                                    }
-                                },
+                                onSave = viewModel::updateWindow,
                                 onSignOut = viewModel::signOut,
                             )
 

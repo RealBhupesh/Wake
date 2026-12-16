@@ -56,6 +56,18 @@ private fun Screen(title: String, subtitle: String? = null, content: @Composable
     }
 }
 
+/** Errors and confirmations must be visible: a silent save looked like success. */
+@Composable
+private fun MessageBanner(state: UiState) {
+    val error = state.error
+    val notice = state.notice
+    if (error != null) {
+        Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+    } else if (notice != null) {
+        Text(notice, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
 @Composable
 private fun SectionCard(content: @Composable () -> Unit) {
     Card(
@@ -182,6 +194,7 @@ fun HomeScreen(
     } ?: "—"
 
     Screen(title = "Good evening", subtitle = remote?.receiver?.displayName ?: "Not paired yet") {
+        MessageBanner(state)
         SectionCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -290,6 +303,7 @@ fun SettingsScreen(
     var maxRing by remember(authority) { mutableStateOf(authority?.maxRingSeconds ?: 90) }
 
     Screen(title = "Settings", subtitle = "Hard limits: 90 seconds per ring, five attempts per wake-up, ten a day.") {
+        MessageBanner(state)
         SectionCard {
             Text("Allowed window", style = MaterialTheme.typography.labelLarge)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

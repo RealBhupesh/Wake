@@ -163,6 +163,40 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Saving the window reports success or failure; silence was the old bug. */
+    fun updateWindow(
+        days: Set<Int>,
+        startMinute: Int,
+        endMinute: Int,
+        timezone: String,
+        requireConfirmation: Boolean,
+        localRepeatEnabled: Boolean,
+        maxRingSeconds: Int,
+    ) {
+        viewModelScope.launch {
+            _state.value = _state.value.copy(busy = true, error = null, notice = null)
+            try {
+                container.repository.updateWindow(
+                    allowedDays = days,
+                    startMinute = startMinute,
+                    endMinute = endMinute,
+                    timezone = timezone,
+                    requireConfirmation = requireConfirmation,
+                    localRepeatEnabled = localRepeatEnabled,
+                    maxRingSeconds = maxRingSeconds,
+                )
+                _state.value = _state.value.copy(authority = container.prefs.snapshot(), notice = "Window saved.")
+                reportReadiness()
+            } catch (error: ApiException) {
+                _state.value = _state.value.copy(error = error.message)
+            } catch (error: Exception) {
+                _state.value = _state.value.copy(error = "Could not save the window. Try again when you are online.")
+            } finally {
+                _state.value = _state.value.copy(busy = false)
+            }
+        }
+    }
+
     fun createPairCode() {
         viewModelScope.launch {
             try {

@@ -34,8 +34,9 @@ All commands below were executed in this environment (Linux, Node 22.24.0, npm
 | `npx firebase emulators:exec --only firestore ... vitest run --config vitest.rules.config.ts` | **8 tests, all passing** against the real Firestore emulator |
 | `npm --prefix web install` | 263 packages |
 | `npm --prefix web run typecheck` (`tsc --noEmit`) | **clean** |
-| `npm --prefix web test` (`vitest run`) | **2 files, 26 tests, all passing** (status copy, retry eligibility, send guard, idempotency keys, window formatting, and the API client's retry/no-retry contract) |
+| `npm --prefix web test` (`vitest run`) | **3 files, 30 tests, all passing** (status copy, retry eligibility, send guard, idempotency keys, window formatting, and the API client's retry/no-retry contract) |
 | `npm --prefix web run build` (`vite build`) | **built**: `dist/index.html` 1.09 kB, CSS 6.14 kB, JS 612.61 kB (161 kB gzip) |
+| Chromium render of a **preview-only** build (`web/vite.preview.config.ts`, which aliases the auth provider and the API client to stubs in `web/dev-preview/`) at 390x844 | **rendered with no console errors**: the friend's dashboard (pair card, allowed window, phone readiness, ringing status card, disabled wake button with its reason), Settings (signed in, unpair, sign out, privacy) and Install. Screenshots: `pwa-dashboard.png`, `pwa-settings.png`, `pwa-install.png`. This exercises the real screens and components with fake data; it is **not** proof that Firebase sign-in or the live API work, and the preview config is never deployed |
 | Chromium render of the production build (`npm --prefix web run render:check`, i.e. `vite preview` + Playwright) | **rendered**: title, sign-in form, disabled-until-filled submit, manifest 200 with all three icon purposes, every icon 200, `/sw.js` 200, service worker registered, **no console errors**. Screenshots: `pwa-signin-mobile.png` (390x844) and `pwa-signin-desktop.png` |
 
 Test coverage by area:
@@ -145,6 +146,8 @@ A compile would not catch these, and a device test would have surfaced them late
 | the single-playback check queried any active row after inserting its own | a second attempt could pass the busy check and stack audio | new DAO query `otherActiveAttempt(attemptId)` excludes the attempt being reserved |
 | the playback service called `startActivity` from a background service | blocked on Android 10+, so the lock-screen UI silently failed while the code claimed to open it | removed; the notification's full-screen intent is the only path, and the notification alone is the fallback when the permission is denied |
 | the alarm notification was marked `setSilent(true)` | can suppress the heads-up that is the fallback when full-screen is denied | removed; the channel already carries no sound |
+| saving the allowed window swallowed every error (`runCatching` then a refresh) and the Home and Settings screens never rendered `state.error` or `state.notice` | a failed save looked exactly like a successful one | `AppViewModel.updateWindow` now reports success or failure, and a `MessageBanner` renders both on Home and Settings |
+| the dashboard's countdown and retry check compared server timestamps (`nextRetryAtMs`) against the raw device clock | a phone whose clock was off by hours showed "Ring again in 231m 35s" for a 12-second cooldown, and marked fresh state stale | new `web/src/lib/clock.ts` (`serverNowMs`) corrects the ticking clock by the offset observed in the last snapshot; `Dashboard` uses the corrected clock for retry eligibility and the raw device clock only for snapshot age. 4 tests in `web/tests/clock.test.ts`; re-rendered to confirm "Ring again in 11s" |
 | the ringing screen initialised "I'm awake" as enabled before the owner's confirmation preference had loaded | a fast tap could bypass the maths challenge the owner had turned on | the screen now waits for the preference (`confirmationKnown`) and only enables the button when no challenge is set or the answer is correct |
 | no audio focus, no DND signal | music played over the alarm, and a DND block looked identical to "ringing" | transient `AUDIOFOCUS_GAIN_TRANSIENT` with alarm attributes, abandoned on stop; the ack reason now distinguishes `player_started`, `alarm_volume_zero` and `dnd_active` |
 
@@ -227,7 +230,8 @@ Nothing below can be done without him. None of it was attempted.
 | API | `api/[action].ts`, `api/health.ts`, `api/maintenance/reconcile.ts` |
 | Contracts | `contracts/command.schema.json`, `contracts/status.schema.json`, 6 fixtures |
 | Tests | `tests/` 6 unit files + `tests/rules/` + `tests/helpers.ts` |
-| Web | `web/src/` 18 modules + `web/tests/` + `web/public/` (manifest, icons, service worker) |
+| Web | `web/src/` 19 modules + `web/tests/` 3 files + `web/public/` (manifest, icons, service worker) |
+| Web preview (verification only, not deployed) | `web/vite.preview.config.ts`, `web/dev-preview/` (auth stub, API stub, render script) |
 | Android | `android/` 28 Kotlin files, manifest, resources, Gradle files |
 | Docs | 9 documents in `docs/`, `README.md`, `SECURITY.md`, `IMPLEMENTATION_PLAN.md` |
 | CI | `.github/workflows/ci.yml` (server + rules + web + Android unit tests + secret scan) |

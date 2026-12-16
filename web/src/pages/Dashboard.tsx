@@ -9,6 +9,7 @@ import { useLiveSession } from '../hooks/useLiveSession';
 import { useMyState } from '../hooks/useMyState';
 import { useNow } from '../hooks/useNow';
 import { useOnline } from '../hooks/useOnline';
+import { serverNowMs } from '../lib/clock';
 import { newIdempotencyKey } from '../lib/idempotency';
 import { sendGuard } from '../lib/offline';
 import { describeSession, retryEligibility } from '../lib/status';
@@ -84,8 +85,10 @@ export function Dashboard(): JSX.Element {
   const receiver = state.receiver;
   const device = receiver?.device ?? null;
   const deviceReady = Boolean(device?.enabled && device?.ready && device?.fcmTokenValid);
+  // nextRetryAtMs is on the server clock; the ticking clock is the device's.
+  const serverNow = serverNowMs(now, state.serverTimeMs, updatedAtMs);
   const eligibility = retryEligibility({
-    nowMs: now,
+    nowMs: serverNow,
     sessionStatus: session?.status ?? null,
     nextRetryAtMs: session?.nextRetryAtMs ?? null,
     attemptCount: session?.attemptCount ?? null,
