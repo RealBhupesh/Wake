@@ -62,7 +62,9 @@ android {
             }
         }
         debug {
-            applicationIdSuffix = ".debug"
+            // No applicationIdSuffix on purpose: google-services.json is matched by
+            // package name, and a ".debug" variant would fail the Google services
+            // plugin unless that package was registered in Firebase too.
             versionNameSuffix = "-debug"
         }
     }

@@ -34,7 +34,7 @@ All commands below were executed in this environment (Linux, Node 22.24.0, npm
 | `npx firebase emulators:exec --only firestore ... vitest run --config vitest.rules.config.ts` | **8 tests, all passing** against the real Firestore emulator |
 | `npm --prefix web install` | 263 packages |
 | `npm --prefix web run typecheck` (`tsc --noEmit`) | **clean** |
-| `npm --prefix web test` (`vitest run`) | **1 file, 17 tests, all passing** |
+| `npm --prefix web test` (`vitest run`) | **2 files, 26 tests, all passing** (status copy, retry eligibility, send guard, idempotency keys, window formatting, and the API client's retry/no-retry contract) |
 | `npm --prefix web run build` (`vite build`) | **built**: `dist/index.html` 1.09 kB, CSS 6.14 kB, JS 612.61 kB (161 kB gzip) |
 | Chromium render of the production build (`npm --prefix web run render:check`, i.e. `vite preview` + Playwright) | **rendered**: title, sign-in form, disabled-until-filled submit, manifest 200 with all three icon purposes, every icon 200, `/sw.js` 200, service worker registered, **no console errors**. Screenshots: `pwa-signin-mobile.png` (390x844) and `pwa-signin-desktop.png` |
 
@@ -81,10 +81,17 @@ Gradle scripts and the version catalog are written but unbuilt and untested.
   **never been executed**: it needs `./gradlew :app:testDebugUnitTest`.
 - `android/app/src/androidTest/.../AlarmServiceInstrumentationTest.kt` is a
   placeholder that only asserts the app under test starts. It has never run.
-- Version pins in `android/gradle/libs.versions.toml` (AGP 8.7.3, Kotlin 2.0.21, KSP
-  2.0.21-1.0.26, Compose BOM 2024.11.00, Firebase BOM 33.5.1, Room 2.6.1, Work 2.10.0,
-  DataStore 1.1.1, OkHttp 4.12.0) are **not verified against the official release
-  notes**. Check them at the first build.
+- Version pins were checked for **existence** against the real repositories
+  (`dl.google.com` and `repo1.maven.org` metadata), and all of them resolve:
+  AGP 8.7.3, Kotlin 2.0.21, KSP 2.0.21-1.0.26, Compose BOM 2024.11.00 (material-icons
+  1.7.5), Firebase BOM 33.5.1, Room 2.6.1, Work 2.10.0, DataStore 1.1.1,
+  core-ktx 1.15.0, lifecycle 2.8.7 (runtime/viewmodel-compose/service),
+  activity-compose 1.9.3, navigation-compose 2.8.4, coroutines 1.9.0,
+  serialization-json 1.7.3, google-services 4.4.2, OkHttp 4.12.0, and the test
+  libraries (junit ext 1.2.1, runner 1.6.2, espresso 3.6.1, mockk 1.13.13,
+  truth 1.4.4). The Gradle 8.9 distribution URL also resolves. **Existence is not
+  compatibility**: nothing has been compiled, so AGP/Kotlin/Compose alignment is
+  still unproven.
 - The Gradle wrapper jar is not committed (binary). Generate it with
   `gradle wrapper --gradle-version 8.9` as described in `docs/install-android.md`.
 
@@ -111,6 +118,21 @@ Other written-but-unrun pieces:
 - No Playwright/WebKit suite exists yet (browser binaries are not available here).
 
 ---
+
+### Android compile-risk pass (static, no build)
+
+Checked by reading the source against the pinned versions. Fixed here:
+
+| Issue | Effect if left | Fix |
+|---|---|---|
+| `BuildConfigFields.kt` used `BuildConfig.API_BASE_URL` without importing the generated class (it lives in `app.wakemate.privatealarm`, the file is in `.app`) | unresolved reference, build fails | added `import app.wakemate.privatealarm.BuildConfig` |
+| `debug { applicationIdSuffix = ".debug" }` | the Google services plugin matches `google-services.json` by package name, so a debug build would fail unless `.debug` was registered in Firebase too | removed the suffix, kept `versionNameSuffix` |
+| root `build.gradle.kts` did not declare the serialization plugin that the app module applies | plugin resolution could fail on a clean machine | added `alias(libs.plugins.kotlin.serialization) apply false` |
+
+Remaining guesses, stated rather than silently chosen: the exact AGP/Kotlin/Compose
+combination is only proven to exist, not to compile; `kotlinOptions { jvmTarget }` is
+deprecated in Kotlin 2.0 but still accepted; the Compose Material 3 icons artifact is
+pulled through the BOM at 1.7.5; WorkManager 2.10.0 assumes `compileSdk 35`.
 
 ## 4. What is genuinely working (ran, passing)
 
@@ -166,6 +188,10 @@ Nothing below can be done without him. None of it was attempted.
   challenge is implemented in the ringing screen, but the bounded local repeat pattern
   is not implemented (only the setting is stored).
 - **No App Check.** Auth, explicit enrolment, epochs and rate limits are the controls.
+- The Android build is the biggest unknown: a first compile will very likely surface
+  small API mismatches (Compose, Room codegen, DataStore) that no amount of reading
+  can rule out. Everything is written to be fixable in one sitting, and the JVM tests
+  are ready to run.
 - **No web push to the iPhone**, as designed.
 - **No emulator-based test of the full API over HTTP**: the handlers are tested at the
   domain level, the router at the unit level, and neither through a live HTTP server.

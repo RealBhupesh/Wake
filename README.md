@@ -79,6 +79,7 @@ commands are in `docs/setup-firebase.md` and `docs/deployment.md`.
 ## Documentation
 
 - [Architecture](docs/architecture.md)
+- [Setup checklist (start here)](docs/setup-checklist.md)
 - [Firebase setup](docs/setup-firebase.md)
 - [Deployment](docs/deployment.md)
 - [Install the Android app](docs/install-android.md)

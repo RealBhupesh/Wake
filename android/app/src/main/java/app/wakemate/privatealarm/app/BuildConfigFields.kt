@@ -1,5 +1,7 @@
 package app.wakemate.privatealarm.app
 
+import app.wakemate.privatealarm.BuildConfig
+
 /**
  * Build-time configuration. The API base URL is injected from Gradle
  * (see app/build.gradle.kts and local.properties). No secrets live here: the
