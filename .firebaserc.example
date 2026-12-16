@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "your-wakemate-project-id",
+    "dev": "your-wakemate-dev-project-id"
+  }
+}

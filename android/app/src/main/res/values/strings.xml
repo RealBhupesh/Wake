@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WakeMate</string>
+    <string name="channel_alarm_name">Wake-up alarm</string>
+    <string name="channel_alarm_description">Alarms a paired friend can ring, inside your allowed hours.</string>
+    <string name="channel_status_name">Status</string>
+    <string name="channel_status_description">Pairing, setup and delivery notices.</string>
+    <string name="alarm_notification_title">Wake up</string>
+    <string name="alarm_notification_stop">Stop</string>
+    <string name="alarm_notification_snooze">Snooze</string>
+    <string name="alarm_awake">I\'m awake</string>
+    <string name="alarm_stop">Stop</string>
+    <string name="alarm_wake_up">Wake up!</string>
+    <string name="pairing_code_label">Pairing code</string>
+    <string name="armed_label">Remote wake-ups</string>
+    <string name="disarmed_label">Remote wake-ups off</string>
+</resources>

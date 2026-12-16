@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wakemate.app/schemas/status.schema.json",
+  "title": "WakeMate receiver ack event (callable ackEvent payload)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["deviceId","sessionId","attemptId","eventId","eventType","localOccurredAtMs"],
+  "properties": {
+    "deviceId": { "type": "string", "format": "uuid" },
+    "sessionId": { "type": "string", "format": "uuid" },
+    "attemptId": { "type": "string", "format": "uuid" },
+    "eventId": { "type": "string", "format": "uuid" },
+    "eventType": { "enum": ["RECEIVED","RINGING","STOPPED","TIMED_OUT","INTERRUPTED","REJECTED","FAILED","AWAKE_CONFIRMED"] },
+    "localOccurredAtMs": { "type": "integer", "minimum": 0 },
+    "reason": { "type": "string", "maxLength": 64 },
+    "appVersion": { "type": "string", "maxLength": 32 }
+  }
+}

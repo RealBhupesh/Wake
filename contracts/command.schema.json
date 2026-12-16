@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wakemate.app/schemas/command.schema.json",
+  "title": "WakeMate remote alarm command (FCM data payload, all values are strings)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v","type","sessionId","attemptId","sequence","pairId","pairEpoch","policyRevision","deviceId","registrationEpoch","issuedAtMs","expiresAtMs","maxRingSeconds"],
+  "properties": {
+    "v": { "const": "1" },
+    "type": { "const": "REMOTE_ALARM" },
+    "sessionId": { "type": "string", "format": "uuid" },
+    "attemptId": { "type": "string", "format": "uuid" },
+    "sequence": { "type": "string", "pattern": "^[1-9][0-9]{0,2}$" },
+    "pairId": { "type": "string", "format": "uuid" },
+    "pairEpoch": { "type": "string", "pattern": "^[1-9][0-9]{0,8}$" },
+    "policyRevision": { "type": "string", "pattern": "^[1-9][0-9]{0,8}$" },
+    "deviceId": { "type": "string", "format": "uuid" },
+    "registrationEpoch": { "type": "string", "pattern": "^[1-9][0-9]{0,8}$" },
+    "issuedAtMs": { "type": "string", "pattern": "^[0-9]{13}$" },
+    "expiresAtMs": { "type": "string", "pattern": "^[0-9]{13}$" },
+    "maxRingSeconds": { "type": "string", "pattern": "^(?:[1-9]|[1-8][0-9]|90)$" }
+  }
+}

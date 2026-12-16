@@ -1,0 +1,59 @@
+rules_version = '2';
+
+// WakeMate: deny by default. Clients read only the two client-safe projection
+// views, and only where they are a participant on that document. Every mutation
+// goes through the API, which uses the Admin SDK and enforces authorization
+// itself. Device tokens, invites, sessions, the outbox and rate limits are
+// server-only and have no client read path at all.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Custom claims are set only by the provisioning script.
+    function approved() {
+      return signedIn() && request.auth.token.approved == true;
+    }
+
+    function isParticipant(data) {
+      return approved() && (
+        request.auth.uid == data.receiverUid ||
+        request.auth.uid == data.controllerUid
+      );
+    }
+
+    match /pairViews/{pairId} {
+      allow get, list: if isParticipant(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    match /sessionViews/{sessionId} {
+      allow get, list: if isParticipant(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    // A member may read their own membership record (role and display name).
+    match /members/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // Explicitly closed: private state and server-only collections.
+    match /receivers/{uid} { allow read, write: if false; }
+    match /devices/{deviceId} { allow read, write: if false; }
+    match /pairs/{pairId} { allow read, write: if false; }
+    match /invites/{digest} { allow read, write: if false; }
+    match /sessions/{sessionId} { allow read, write: if false; }
+    match /sessions/{sessionId}/attempts/{attemptId} { allow read, write: if false; }
+    match /dispatchOutbox/{attemptId} { allow read, write: if false; }
+    match /requestKeys/{hash} { allow read, write: if false; }
+    match /rateLimits/{key} { allow read, write: if false; }
+    match /counters/{key} { allow read, write: if false; }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
