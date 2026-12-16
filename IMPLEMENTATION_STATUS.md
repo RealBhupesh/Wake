@@ -30,7 +30,7 @@ All commands below were executed in this environment (Linux, Node 22.24.0, npm
 |---|---|
 | `npm install` (root) | 502 packages, no errors |
 | `npx tsc -p tsconfig.server.json --noEmit` | **clean**, no errors (`server/` + `api/`) |
-| `npx vitest run` | **7 files, 76 tests, all passing** |
+| `npx vitest run` | **8 files, 87 tests, all passing** (includes the HTTP contract: CORS, method, unknown action, auth, role and payload rejection) |
 | `npx firebase emulators:exec --only firestore ... vitest run --config vitest.rules.config.ts` | **8 tests, all passing** against the real Firestore emulator |
 | `npm --prefix web install` | 263 packages |
 | `npm --prefix web run typecheck` (`tsc --noEmit`) | **clean** |
@@ -133,6 +133,24 @@ Remaining guesses, stated rather than silently chosen: the exact AGP/Kotlin/Comp
 combination is only proven to exist, not to compile; `kotlinOptions { jvmTarget }` is
 deprecated in Kotlin 2.0 but still accepted; the Compose Material 3 icons artifact is
 pulled through the BOM at 1.7.5; WorkManager 2.10.0 assumes `compileSdk 35`.
+
+### Android runtime pass (static, no build)
+
+A compile would not catch these, and a device test would have surfaced them late:
+
+| Defect | Consequence | Fix |
+|---|---|---|
+| `WakeMessagingService` handed reserve-and-start to a detached coroutine | `FirebaseMessagingService` stops the process soon after the callback returns, so the command could be lost before playback started | both callbacks now block with `runBlocking { withTimeoutOrNull(15_000) { ... } }` |
+| a crash or force-stop during an alarm left the Room row `RINGING` for ever | the next alarm would be refused as "already ringing" until app data was cleared | `recoverInterruptedAttempts()` marks stale rows `INTERRUPTED`, tombstones the attempt id and queues an honest ack; called on app start and before every reservation |
+| the single-playback check queried any active row after inserting its own | a second attempt could pass the busy check and stack audio | new DAO query `otherActiveAttempt(attemptId)` excludes the attempt being reserved |
+| the playback service called `startActivity` from a background service | blocked on Android 10+, so the lock-screen UI silently failed while the code claimed to open it | removed; the notification's full-screen intent is the only path, and the notification alone is the fallback when the permission is denied |
+| the alarm notification was marked `setSilent(true)` | can suppress the heads-up that is the fallback when full-screen is denied | removed; the channel already carries no sound |
+| no audio focus, no DND signal | music played over the alarm, and a DND block looked identical to "ringing" | transient `AUDIOFOCUS_GAIN_TRANSIENT` with alarm attributes, abandoned on stop; the ack reason now distinguishes `player_started`, `alarm_volume_zero` and `dnd_active` |
+
+Checked and found correct: the boot receiver only reschedules a future fallback and
+never starts playback or replays a remote command; the ack queue is written before any
+network call and survives process death; terminal attempt ids are tombstoned in
+DataStore, so a late duplicate cannot ring.
 
 ## 4. What is genuinely working (ran, passing)
 

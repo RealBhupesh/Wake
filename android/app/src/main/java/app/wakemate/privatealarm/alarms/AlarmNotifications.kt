@@ -82,7 +82,9 @@ object AlarmNotifications {
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
-            .setSilent(true)
+            // No setSilent here: the channel already carries no sound, and a silent
+            // notification can lose its heads-up, which is the fallback when the
+            // full-screen intent is denied.
             .setFullScreenIntent(contentIntent, true)
             .setContentIntent(contentIntent)
             .addAction(0, context.getString(R.string.alarm_notification_stop), stopPending)

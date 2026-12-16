@@ -1,9 +1,12 @@
 package app.wakemate.privatealarm.alarms
 
+import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
@@ -33,6 +36,7 @@ class AlarmPlaybackService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var sessionId: String = ""
     private var attemptId: String = ""
+    private var focusRequest: AudioFocusRequest? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -102,6 +106,10 @@ class AlarmPlaybackService : Service() {
 
             val audioManager = getSystemService(AudioManager::class.java)
             val silent = audioManager != null && AlarmTonePlayer.alarmVolumeIsZero(audioManager)
+            val dndActive = isDndActive()
+            // Take transient focus so music ducks or pauses instead of playing over
+            // the alarm. Failure is not fatal: the alarm still plays.
+            requestFocus()
             if (!player.start()) {
                 repository.finishAttempt(attemptId, "FAILED", "player_start_failed", now)
                 repository.queueAck(sessionId, attemptId, "FAILED", now, "player_start_failed")
@@ -112,8 +120,15 @@ class AlarmPlaybackService : Service() {
 
             acquireWakeLock()
             repository.markRinging(attemptId, now)
-            repository.queueAck(sessionId, attemptId, "RINGING", now, if (silent) "alarm_volume_zero" else "player_started")
-            openRingingScreen(senderName)
+            val reason = when {
+                silent -> "alarm_volume_zero"
+                dndActive -> "dnd_active"
+                else -> "player_started"
+            }
+            repository.queueAck(sessionId, attemptId, "RINGING", now, reason)
+            // The full-screen intent on the alarm notification is the supported way
+            // to raise the lock-screen UI. Starting an activity directly from a
+            // background service is blocked on Android 10+, so it is not attempted.
 
             val seconds = requestedSeconds.coerceIn(1, 90)
             timeoutJob?.cancel()
@@ -130,19 +145,6 @@ class AlarmPlaybackService : Service() {
                 stopAlarm(TIMED_OUT, "timeout")
             }
         }
-    }
-
-    private fun openRingingScreen(senderName: String?) {
-        val intent = Intent(this, RingingActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(RingingActivity.EXTRA_SESSION_ID, sessionId)
-            putExtra(RingingActivity.EXTRA_ATTEMPT_ID, attemptId)
-            putExtra(RingingActivity.EXTRA_SENDER, senderName)
-        }
-        if (AlarmNotifications.canUseFullScreen(this)) {
-            runCatching { startActivity(intent) }
-        }
-        // When full-screen is denied the notification is the supported path.
     }
 
     private fun confirmAwake() {
@@ -170,6 +172,7 @@ class AlarmPlaybackService : Service() {
     private fun stopAlarmInternal() {
         timeoutJob?.cancel()
         player.stop()
+        abandonFocus()
         releaseWakeLock()
         activeAttemptId = null
         runCatching {
@@ -177,6 +180,43 @@ class AlarmPlaybackService : Service() {
         }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun isDndActive(): Boolean {
+        val manager = getSystemService(NotificationManager::class.java) ?: return false
+        return manager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+    }
+
+    private fun requestFocus() {
+        val manager = getSystemService(AudioManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener { }
+                .build()
+            focusRequest = request
+            manager.requestAudioFocus(request)
+        } else {
+            @Suppress("DEPRECATION")
+            manager.requestAudioFocus(null, AudioManager.STREAM_ALARM, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+        }
+    }
+
+    private fun abandonFocus() {
+        val manager = getSystemService(AudioManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { manager.abandonAudioFocusRequest(it) }
+            focusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            manager.abandonAudioFocus(null)
+        }
     }
 
     private fun acquireWakeLock() {
@@ -196,6 +236,7 @@ class AlarmPlaybackService : Service() {
     override fun onDestroy() {
         timeoutJob?.cancel()
         player.stop()
+        abandonFocus()
         releaseWakeLock()
         if (activeAttemptId == attemptId) activeAttemptId = null
         scope.cancel()

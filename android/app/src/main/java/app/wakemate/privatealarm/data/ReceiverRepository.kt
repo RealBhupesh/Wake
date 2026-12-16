@@ -192,6 +192,7 @@ class ReceiverRepository(
      */
     suspend fun reserveAttempt(command: RemoteCommand, nowMs: Long = System.currentTimeMillis()): ReserveResult =
         mutex.withLock {
+            recoverInterruptedAttempts(nowMs)
             val authority = localAuthority()
             val terminal = prefs.isTerminalAttempt(command.attemptId)
             val awake = prefs.isSessionAwake(command.sessionId)
@@ -216,13 +217,37 @@ class ReceiverRepository(
             val rowId = dao.insertAttempt(entity)
             if (rowId == -1L) return ReserveResult(false, "duplicate_attempt", dao.attempt(command.attemptId))
 
-            val ringing = dao.activeAttempt()
-            if (ringing != null && ringing.attemptId != command.attemptId) {
+            val ringing = dao.otherActiveAttempt(command.attemptId)
+            if (ringing != null) {
                 dao.updateAttemptState(command.attemptId, "FAILED", null, nowMs, "busy")
                 return ReserveResult(false, "already_ringing", entity)
             }
             ReserveResult(true, "ok", entity)
         }
+
+    /**
+     * A process death during an alarm leaves a RESERVED/RINGING row behind, which
+     * would otherwise block every future alarm as "already ringing". Called on app
+     * start and before a new attempt is reserved.
+     */
+    suspend fun recoverInterruptedAttempts(nowMs: Long = System.currentTimeMillis()): Int {
+        val active = dao.activeAttempt() ?: return 0
+        val count = dao.interruptActiveAttempts(nowMs, "process_death")
+        if (count > 0) {
+            prefs.markTerminalAttempt(active.attemptId)
+            dao.insertAck(
+                AckEventEntity(
+                    eventId = UUID.randomUUID().toString(),
+                    sessionId = active.sessionId,
+                    attemptId = active.attemptId,
+                    eventType = "INTERRUPTED",
+                    localOccurredAtMs = nowMs,
+                    createdAtMs = nowMs,
+                ),
+            )
+        }
+        return count
+    }
 
     suspend fun markRinging(attemptId: String, nowMs: Long) {
         dao.updateAttemptState(attemptId, "RINGING", nowMs, null, null)

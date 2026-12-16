@@ -18,6 +18,19 @@ interface WakeMateDao {
     @Query("SELECT * FROM attempts WHERE state IN ('RESERVED','RINGING') ORDER BY requestedAtMs DESC LIMIT 1")
     suspend fun activeAttempt(): AttemptEntity?
 
+    /** Any *other* attempt still holding the single playback slot. */
+    @Query(
+        "SELECT * FROM attempts WHERE state IN ('RESERVED','RINGING') AND attemptId != :attemptId " +
+            "ORDER BY requestedAtMs DESC LIMIT 1",
+    )
+    suspend fun otherActiveAttempt(attemptId: String): AttemptEntity?
+
+    @Query(
+        "UPDATE attempts SET state = 'INTERRUPTED', endedAtMs = :nowMs, terminalReason = :reason " +
+            "WHERE state IN ('RESERVED','RINGING')",
+    )
+    suspend fun interruptActiveAttempts(nowMs: Long, reason: String): Int
+
     @Query(
         "UPDATE attempts SET state = :state, startedAtMs = :startedAtMs, endedAtMs = :endedAtMs, " +
             "terminalReason = :terminalReason WHERE attemptId = :attemptId",
