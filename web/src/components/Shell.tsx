@@ -7,7 +7,7 @@ export function Shell({ children, title }: { children: ReactNode; title?: string
     <div className="app">
       <header className="app-header">
         <Link to="/" className="brand" aria-label="WakeMate home">
-          <span className="brand-mark" aria-hidden="true" />
+          <img className="brand-icon" src="/icons/icon-192.png" alt="" aria-hidden="true" width={28} height={28} />
           <span className="brand-name">WakeMate</span>
         </Link>
         <nav className="app-nav" aria-label="Main">

@@ -36,6 +36,7 @@ All commands below were executed in this environment (Linux, Node 22.24.0, npm
 | `npm --prefix web run typecheck` (`tsc --noEmit`) | **clean** |
 | `npm --prefix web test` (`vitest run`) | **1 file, 17 tests, all passing** |
 | `npm --prefix web run build` (`vite build`) | **built**: `dist/index.html` 1.09 kB, CSS 6.14 kB, JS 612.61 kB (161 kB gzip) |
+| Chromium render of the production build (`npm --prefix web run render:check`, i.e. `vite preview` + Playwright) | **rendered**: title, sign-in form, disabled-until-filled submit, manifest 200 with all three icon purposes, every icon 200, `/sw.js` 200, service worker registered, **no console errors**. Screenshots: `pwa-signin-mobile.png` (390x844) and `pwa-signin-desktop.png` |
 
 Test coverage by area:
 
@@ -100,10 +101,13 @@ Other written-but-unrun pieces:
   `server/pairing.ts`, `server/devices.ts`, `server/policies.ts`, `server/state.ts` —
   type-checked and exercised only through in-memory stores or not at all; none has
   touched a real Firestore database or a real FCM endpoint.
-- The web app's authenticated screens have never been rendered in a browser: they
-  need a Firebase project. Only the production build is verified.
+- The web app's **signed-in** screens have never been rendered: they need a Firebase
+  project and a real account. The signed-out shell was rendered in Chromium and
+  inspected (see section 2); everything behind the login is verified only by the type
+  checker, the unit tests and the build.
 - `web/public/sw.js` (service worker) is written but never exercised.
-- The PWA has never been added to a Home Screen on an iPhone.
+- The PWA has never been added to a Home Screen on an iPhone, and the service worker
+  has been registered in Chromium but never exercised offline.
 - No Playwright/WebKit suite exists yet (browser binaries are not available here).
 
 ---

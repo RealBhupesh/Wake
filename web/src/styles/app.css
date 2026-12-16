@@ -63,14 +63,12 @@ body {
   padding: 14px 18px 6px; max-width: 560px; width: 100%; margin: 0 auto;
 }
 .brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; color: var(--ink); font-weight: 650; }
-.brand-mark {
-  width: 26px; height: 26px; border-radius: 50%;
-  background: radial-gradient(circle at 50% 62%, var(--purple) 0 42%, transparent 43%),
-    linear-gradient(180deg, var(--coral) 0%, var(--cream-2) 100%);
-  border: 1.5px solid var(--ink);
+.brand-icon {
+  border-radius: 50%;
   display: inline-block;
+  box-shadow: 0 1px 2px rgba(27, 23, 32, 0.18);
 }
-.brand-mark-large { width: 56px; height: 56px; }
+.brand-icon-large { width: 64px; height: 64px; }
 .pulse { animation: pulse 1.6s ease-in-out infinite; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
 
@@ -129,7 +127,13 @@ body {
   display: inline-flex; align-items: center; justify-content: center; text-decoration: none;
 }
 .btn-full { width: 100%; }
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn:disabled { cursor: not-allowed; }
+.btn-primary:disabled, .btn-wake:disabled {
+  background: var(--purple-soft);
+  color: var(--ink-faint);
+  box-shadow: none;
+}
+.btn-ghost:disabled, .btn-danger:disabled { opacity: 0.55; }
 .btn:active:not(:disabled) { transform: scale(0.985); }
 .btn-primary { background: var(--purple); color: #fff; }
 .btn-wake { background: var(--coral); color: #2a0d08; font-size: 19px; min-height: 62px; box-shadow: 0 8px 22px rgba(255, 107, 87, 0.32); }

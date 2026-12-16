@@ -12,7 +12,7 @@ function Splash(): JSX.Element {
     <div className="app app-centered">
       <main className="app-main narrow">
         <div className="hero">
-          <span className="brand-mark brand-mark-large pulse" aria-hidden="true" />
+          <img className="brand-icon brand-icon-large pulse" src="/icons/icon-512.png" alt="" aria-hidden="true" width={64} height={64} />
           <p className="muted">Loading…</p>
         </div>
       </main>
