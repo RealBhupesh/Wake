@@ -145,6 +145,7 @@ A compile would not catch these, and a device test would have surfaced them late
 | the single-playback check queried any active row after inserting its own | a second attempt could pass the busy check and stack audio | new DAO query `otherActiveAttempt(attemptId)` excludes the attempt being reserved |
 | the playback service called `startActivity` from a background service | blocked on Android 10+, so the lock-screen UI silently failed while the code claimed to open it | removed; the notification's full-screen intent is the only path, and the notification alone is the fallback when the permission is denied |
 | the alarm notification was marked `setSilent(true)` | can suppress the heads-up that is the fallback when full-screen is denied | removed; the channel already carries no sound |
+| the ringing screen initialised "I'm awake" as enabled before the owner's confirmation preference had loaded | a fast tap could bypass the maths challenge the owner had turned on | the screen now waits for the preference (`confirmationKnown`) and only enables the button when no challenge is set or the answer is correct |
 | no audio focus, no DND signal | music played over the alarm, and a DND block looked identical to "ringing" | transient `AUDIOFOCUS_GAIN_TRANSIENT` with alarm attributes, abandoned on stop; the ack reason now distinguishes `player_started`, `alarm_volume_zero` and `dnd_active` |
 
 Checked and found correct: the boot receiver only reschedules a future fallback and

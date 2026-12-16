@@ -72,16 +72,22 @@ class RingingActivity : ComponentActivity() {
             WakeMateTheme {
                 val scope = androidx.compose.runtime.rememberCoroutineScope()
                 var awake by remember { mutableStateOf(false) }
+                // Loaded asynchronously, so "I'm awake" must stay disabled until the
+                // owner's confirmation preference is actually known: defaulting to
+                // "no puzzle needed" would let a tap bypass an enabled challenge.
+                val authorityLoaded = remember { mutableStateOf(false) }
                 val authority = remember { mutableStateOf<app.wakemate.privatealarm.data.prefs.ReceiverPrefs.Authority?>(null) }
 
                 androidx.compose.runtime.LaunchedEffect(Unit) {
                     authority.value = application.wakeMate.container.prefs.snapshot()
+                    authorityLoaded.value = true
                 }
 
                 val requireChallenge = authority.value?.requireConfirmation == true
                 RingingScreen(
                     senderName = sender,
                     requireChallenge = requireChallenge,
+                    confirmationKnown = authorityLoaded.value,
                     onStop = {
                         AlarmPlaybackService.stop(this@RingingActivity)
                         finishAndRemoveTask()
@@ -114,12 +120,14 @@ class RingingActivity : ComponentActivity() {
 private fun RingingScreen(
     senderName: String?,
     requireChallenge: Boolean,
+    confirmationKnown: Boolean,
     onStop: () -> Unit,
     onAwake: () -> Unit,
 ) {
     val clock = remember { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()) }
     var answer by remember { mutableStateOf("") }
-    var confirmed by remember { mutableStateOf(!requireChallenge) }
+    var solved by remember { mutableStateOf(false) }
+    val confirmed = confirmationKnown && (!requireChallenge || solved)
     val left = remember { Random.nextInt(11, 29) }
     val right = remember { Random.nextInt(3, 12) }
 
@@ -161,7 +169,7 @@ private fun RingingScreen(
                 value = answer,
                 onValueChange = { value ->
                     answer = value.filter(Char::isDigit).take(3)
-                    confirmed = answer.toIntOrNull() == left + right
+                    solved = answer.toIntOrNull() == left + right
                 },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
