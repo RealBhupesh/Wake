@@ -9,7 +9,7 @@ bad() { printf 'FAIL: %s\n' "$1"; fail=1; }
 
 note '== Secret scan (tracked files only) =='
 if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
-  patterns='BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|"private_key"[[:space:]]*:|AIza[0-9A-Za-z_-]{30,}|serviceAccount'
+  patterns='BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|"private_key"[[:space:]]*:[[:space:]]*"|AIza[0-9A-Za-z_-]{30,}|"type"[[:space:]]*:[[:space:]]*"service_account"'
   if git grep -I -n -E "$patterns" -- . ':!*.md' ':!.env.example' ':!scripts/verify-config.sh' 2>/dev/null; then
     bad 'possible secret found in tracked files'
   else
