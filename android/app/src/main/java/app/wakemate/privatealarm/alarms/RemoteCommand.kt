@@ -34,6 +34,7 @@ data class LocalAuthority(
     val startMinute: Int,
     val endMinute: Int,
     val timezone: String,
+    val maxRingSeconds: Int = 90,
 )
 
 sealed interface CommandCheck {
@@ -45,7 +46,11 @@ object RemoteCommandValidator {
 
     private const val SUPPORTED_VERSION = "1"
     private const val SUPPORTED_TYPE = "REMOTE_ALARM"
-    private const val MAX_CLOCK_SKEW_MS = 5 * 60_000L
+    private const val MAX_CLOCK_SKEW_MS = 5_000L
+    private const val MAX_VALIDITY_MS = 30_000L
+    private val uuid = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", RegexOption.IGNORE_CASE)
+    private val positive = Regex("[1-9][0-9]{0,8}")
+    private val timestamp = Regex("[0-9]{13}")
     private const val MAX_RING_SECONDS = 90
 
     /** Strict schema. Unknown fields, missing fields and wrong types are all rejected. */
@@ -56,6 +61,16 @@ object RemoteCommandValidator {
         )
         for (key in required) {
             if (data[key].isNullOrBlank()) return CommandCheck.Rejected("missing:$key")
+        }
+        if (data.size != required.size) return CommandCheck.Rejected("unknown_field")
+        for (key in listOf("sessionId", "attemptId", "pairId", "deviceId")) {
+            if (!uuid.matches(data.getValue(key))) return CommandCheck.Rejected("bad_id")
+        }
+        for (key in listOf("sequence", "pairEpoch", "policyRevision", "registrationEpoch", "maxRingSeconds")) {
+            if (!positive.matches(data.getValue(key))) return CommandCheck.Rejected("bad_number")
+        }
+        for (key in listOf("issuedAtMs", "expiresAtMs")) {
+            if (!timestamp.matches(data.getValue(key))) return CommandCheck.Rejected("bad_time")
         }
         if (data["v"] != SUPPORTED_VERSION) return CommandCheck.Rejected("unsupported_version")
         if (data["type"] != SUPPORTED_TYPE) return CommandCheck.Rejected("unsupported_type")
@@ -69,10 +84,10 @@ object RemoteCommandValidator {
         val expiresAtMs = data["expiresAtMs"]!!.toLongOrNull() ?: return CommandCheck.Rejected("bad_expires_at")
         val maxRingSeconds = data["maxRingSeconds"]!!.toIntOrNull() ?: return CommandCheck.Rejected("bad_ring_seconds")
 
-        if (sequence < 1) return CommandCheck.Rejected("bad_sequence")
+        if (sequence !in 1..5) return CommandCheck.Rejected("bad_sequence")
         if (maxRingSeconds !in 1..MAX_RING_SECONDS) return CommandCheck.Rejected("ring_out_of_range")
         if (expiresAtMs <= issuedAtMs) return CommandCheck.Rejected("bad_validity")
-        if (expiresAtMs - issuedAtMs > MAX_CLOCK_SKEW_MS) return CommandCheck.Rejected("validity_too_long")
+        if (expiresAtMs - issuedAtMs > MAX_VALIDITY_MS) return CommandCheck.Rejected("validity_too_long")
 
         return CommandCheck.Accepted(
             RemoteCommand(
@@ -119,10 +134,26 @@ object RemoteCommandValidator {
         if (authority.policyRevision != command.policyRevision) {
             return CommandCheck.Rejected("policy_revision_mismatch")
         }
-        if (nowMs > command.expiresAtMs) return CommandCheck.Rejected("expired")
+        if (command.maxRingSeconds !in 1..authority.maxRingSeconds) return CommandCheck.Rejected("duration_not_allowed")
+        if (nowMs >= command.expiresAtMs || remainingMillis(command, nowMs) <= 0) return CommandCheck.Rejected("expired")
         if (command.issuedAtMs - nowMs > MAX_CLOCK_SKEW_MS) return CommandCheck.Rejected("issued_in_future")
         if (!isWithinWindow(authority, nowMs)) return CommandCheck.Rejected("outside_window")
         return CommandCheck.Accepted(command)
+    }
+
+    // Starting late never extends the controller's original ring deadline.
+    fun remainingMillis(command: RemoteCommand, nowMs: Long): Long {
+        val limit = command.maxRingSeconds * 1000L
+        return (command.issuedAtMs + limit - nowMs).coerceIn(0, limit)
+    }
+
+    /** Identifier of the local window's starting day, including across midnight. */
+    fun windowKey(authority: LocalAuthority, nowMs: Long): String? {
+        if (!isWithinWindow(authority, nowMs)) return null
+        val local = Instant.ofEpochMilli(nowMs).atZone(ZoneId.of(authority.timezone))
+        val yesterday = authority.startMinute > authority.endMinute &&
+            local.hour * 60 + local.minute < authority.endMinute
+        return local.toLocalDate().minusDays(if (yesterday) 1L else 0L).toString()
     }
 
     /**
