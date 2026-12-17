@@ -23,7 +23,12 @@ use an isolated test project or leave them unconfigured.
 ## Deploy and verify
 
 1. Keep Firebase on Spark without enabling billing. Use the same project for Admin, both client registrations, Auth users and deployed Firestore rules/indexes. Review quotas before relying on the service.
-2. Import the **repository root** in Vercel with preset **Other** and Node 22. `vercel.json` defines dependency installation, sender build, `web/dist`, API functions and routing. Use a region near Firestore if available.
+2. Import the **repository root** in Vercel with preset **Other** and Node 22.
+   `vercel.json` defines dependency installation, sender build, `web/dist`, API
+   functions and routing. For private, non-commercial use, choose a personal Vercel
+   Hobby project and leave function memory at the Fluid Compute default. If
+   Firestore is in Mumbai (`asia-south1`), select Mumbai (`bom1`) for the functions
+   in Vercel when available.
 3. Configure production values before deploying the reviewed commit. Add the site hostname to Firebase Authentication's authorized domains. Confirm API routes return JSON, not the single-page app's HTML.
 4. From a trusted shell, point `WAKEMATE_API_BASE_URL` at the canonical HTTPS origin and run the [release smoke test](release.md). Only use an ID token after independently verifying that origin.
 5. Install a receiver built for this exact API. A successful website build cannot update the URL or Firebase app inside an existing APK.
