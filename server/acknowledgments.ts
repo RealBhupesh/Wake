@@ -43,12 +43,26 @@ export async function commitAck(store: TxStore, input: AckInput, nowMs: number):
   const attempt = await store.get(attemptPath);
   if (!attempt || asString(attempt.sessionId) !== input.sessionId) fail('NOT_FOUND');
 
+  if (attempt.deviceId !== input.deviceId || session.deviceId !== input.deviceId ||
+      attempt.registrationEpoch !== device.registrationEpoch) fail('DEVICE_NOT_READY');
+
   const seenEvents = asStringArray(attempt.eventIds);
   if (seenEvents.includes(input.eventId)) {
     return {
       accepted: false,
       ignoredReason: 'DUPLICATE_EVENT_ID',
       sessionStatus: asString(session.status, 'OPEN') as SessionStatus,
+      deviceStatus: asString(attempt.deviceStatus, 'NO_ACK') as DeviceStatus,
+      confirmedAtMs: typeof session.confirmedAtMs === 'number' ? session.confirmedAtMs : null,
+    };
+  }
+
+  // The phone may upload buffered events after a newer attempt began, or
+  // after disarm. Never let those mutate the active projection or revive it.
+  if (session.status !== 'OPEN' || session.activeAttemptId !== input.attemptId) {
+    return {
+      accepted: false, ignoredReason: session.status !== 'OPEN' ? 'SESSION_CLOSED' : 'STALE_ATTEMPT',
+      sessionStatus: session.status as SessionStatus,
       deviceStatus: asString(attempt.deviceStatus, 'NO_ACK') as DeviceStatus,
       confirmedAtMs: typeof session.confirmedAtMs === 'number' ? session.confirmedAtMs : null,
     };
@@ -79,28 +93,19 @@ export async function commitAck(store: TxStore, input: AckInput, nowMs: number):
   };
   store.set(attemptPath, attemptData, { merge: true });
 
-  let sessionStatus = asString(session.status, 'OPEN') as SessionStatus;
-  let confirmedAtMs = typeof session.confirmedAtMs === 'number' ? session.confirmedAtMs : null;
-
-  if (merged.sessionEffect === 'AWAKE_CONFIRMED') {
-    sessionStatus = 'AWAKE_CONFIRMED';
-    confirmedAtMs = nowMs;
-    store.set(sessionPath, {
-      status: 'AWAKE_CONFIRMED',
-      confirmedAtMs: nowMs,
-      nextRetryAtMs: null,
-      terminalReason: 'AWAKE_CONFIRMED',
-      updatedAtMs: nowMs,
-    }, { merge: true });
-  }
-
-  const nextSession: DocData = {
+  const confirmed = merged.sessionEffect === 'AWAKE_CONFIRMED';
+  const sessionStatus: SessionStatus = confirmed ? 'AWAKE_CONFIRMED' : 'OPEN';
+  const confirmedAtMs = confirmed ? nowMs : null;
+  const nextSession = {
     ...session,
-    status: sessionStatus,
-    confirmedAtMs,
-    nextRetryAtMs: merged.sessionEffect === 'AWAKE_CONFIRMED' ? null : session.nextRetryAtMs ?? null,
-    updatedAtMs: nowMs,
+    status: sessionStatus, confirmedAtMs, updatedAtMs: nowMs,
+    ...(confirmed ? {
+      // Keep the lock through the *owner's* window, not the ten-minute retry session.
+      expiresAtMs: session.windowEndAtMs ?? session.expiresAtMs,
+      nextRetryAtMs: null, terminalReason: 'AWAKE_CONFIRMED',
+    } : {}),
   };
+  store.set(sessionPath, nextSession);
   const nextAttempt: DocData = { ...attempt, ...attemptData };
   store.set(`${PATHS.sessionViews}/${input.sessionId}`, sessionViewFromAttempt(nextSession, nextAttempt));
 

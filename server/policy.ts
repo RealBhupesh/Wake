@@ -129,6 +129,10 @@ export function evaluateTrigger(input: TriggerInput, limits: Limits = LIMITS): T
   }
   const windowEnd = windowEndInstant(nowMs, window);
 
+  const dayKey = localDayKey(nowMs, policy.timezone);
+  const usedToday = daily && daily.dayKey === dayKey ? daily.count : 0;
+  if (usedToday >= limits.dailyAttemptCap) return deny('DAILY_LIMIT');
+
   if (session) {
     if (session.status === 'AWAKE_CONFIRMED' && nowMs < session.expiresAtMs) {
       return deny('ALREADY_AWAKE');
@@ -148,8 +152,9 @@ export function evaluateTrigger(input: TriggerInput, limits: Limits = LIMITS): T
         return deny('SESSION_LIMIT');
       }
       const sessionExpiresAtMs = Math.min(session.expiresAtMs, windowEnd);
-      const attemptExpiresAtMs = Math.min(nowMs + limits.commandValidityMs, sessionExpiresAtMs);
+
       const ringSeconds = clampRingSeconds(input.requestedRingSeconds, policy, sessionExpiresAtMs - nowMs, limits);
+      const attemptExpiresAtMs = Math.min(nowMs + limits.commandValidityMs, nowMs + ringSeconds * 1000);
       if (attemptExpiresAtMs <= nowMs || ringSeconds < 1) {
         return deny('OUTSIDE_WINDOW', { nextWindowOpenAtMs: nextWindowOpenInstant(nowMs, window) });
       }
@@ -164,13 +169,10 @@ export function evaluateTrigger(input: TriggerInput, limits: Limits = LIMITS): T
     }
   }
 
-  const dayKey = localDayKey(nowMs, policy.timezone);
-  const usedToday = daily && daily.dayKey === dayKey ? daily.count : 0;
-  if (usedToday >= limits.dailyAttemptCap) return deny('DAILY_LIMIT');
-
   const sessionExpiresAtMs = Math.min(nowMs + limits.sessionMaxDurationMs, windowEnd);
-  const attemptExpiresAtMs = Math.min(nowMs + limits.commandValidityMs, sessionExpiresAtMs);
+
   const ringSeconds = clampRingSeconds(input.requestedRingSeconds, policy, sessionExpiresAtMs - nowMs, limits);
+  const attemptExpiresAtMs = Math.min(nowMs + limits.commandValidityMs, nowMs + ringSeconds * 1000);
   if (attemptExpiresAtMs <= nowMs || ringSeconds < 1) {
     return deny('OUTSIDE_WINDOW', { nextWindowOpenAtMs: nextWindowOpenInstant(nowMs, window) });
   }

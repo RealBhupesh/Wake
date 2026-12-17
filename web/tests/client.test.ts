@@ -35,6 +35,7 @@ describe('callAction', () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(String(url)).toContain('/api/getMyState');
     expect((init as RequestInit).headers).toMatchObject({ Authorization: 'Bearer id-token' });
+    expect((init as RequestInit).redirect).toBe('error');
     expect((init as RequestInit).cache).toBe('no-store');
   });
 
@@ -75,6 +76,28 @@ describe('callAction', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     for (const call of fetchMock.mock.calls) {
       expect(JSON.parse((call[1] as RequestInit).body as string).idempotencyKey).toBe('key-fixed-1');
+    }
+  });
+
+  it('does not replay a one-use code after a lost response', async () => {
+    fetchMock.mockRejectedValue(new TypeError('Disconnected'));
+    await expect(callAction('redeemPairCode', { code: 'ABCD2345' })).rejects.toMatchObject({ reason: 'NETWORK' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('recognizes proxy HTML instead of exposing its contents to the user', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('<html>private</html>', { status: 502 }));
+    await expect(callAction('revokePair', {})).rejects.toMatchObject({ reason: 'INVALID_RESPONSE' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not start a new alarm in a suspended tab', async () => {
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    try {
+      await expect(callAction('triggerAlarm', { idempotencyKey: 'one-gesture' })).rejects.toMatchObject({ reason: 'NETWORK' });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      visibility.mockRestore();
     }
   });
 

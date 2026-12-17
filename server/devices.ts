@@ -1,6 +1,7 @@
 import type { Firestore } from 'firebase-admin/firestore';
 import { Member } from './auth';
 import { DEFAULT_POLICY, PATHS } from './config';
+import { sessionViewFromAttempt } from './sessions';
 import { fail } from './errors';
 import { DocData, TxStore, asBool, asNumber, asString, withTransaction } from './store';
 
@@ -28,14 +29,19 @@ const EMPTY_READINESS: DocData = {
   exactAlarm: false,
 };
 
-function cancelOpenSession(store: TxStore, sessionId: string, nowMs: number, reason: string): void {
-  if (!sessionId) return;
-  store.set(`${PATHS.sessions}/${sessionId}`, {
-    status: 'CANCELED',
-    terminalReason: reason,
-    nextRetryAtMs: null,
-    updatedAtMs: nowMs,
-  }, { merge: true });
+async function cancelOpenSession(store: TxStore, receiver: DocData, nowMs: number, reason: string): Promise<void> {
+  const sessionId = asString(receiver.activeSessionId);
+  const session = sessionId ? await store.get(`${PATHS.sessions}/${sessionId}`) : null;
+  if (session?.status === 'OPEN') {
+    const canceled = { ...session, status: 'CANCELED', terminalReason: reason, nextRetryAtMs: null, updatedAtMs: nowMs };
+    store.set(`${PATHS.sessions}/${sessionId}`, canceled);
+    store.set(`${PATHS.sessionViews}/${sessionId}`, sessionViewFromAttempt(canceled, null));
+  }
+  if (receiver.activePairId) {
+    store.set(`${PATHS.pairViews}/${receiver.activePairId}`, {
+      policy: { armed: false }, liveSessionId: null, updatedAtMs: nowMs,
+    }, { merge: true });
+  }
 }
 
 /** Binds one installation to the receiver. Replacing an installation needs explicit confirmation. */
@@ -68,6 +74,7 @@ export async function registerDevice(
           activeDeviceId,
         });
       }
+      await cancelOpenSession(store, current, nowMs, 'DEVICE_REPLACED');
       if (oldDevice) {
         store.set(`${PATHS.devices}/${activeDeviceId}`, {
           enabled: false,
@@ -79,11 +86,10 @@ export async function registerDevice(
       }
     }
 
-    const registrationEpoch = replacing
-      ? oldEpoch + 1
-      : existingDevice
-        ? asNumber(existingDevice.registrationEpoch, 1)
-        : 1;
+    const sameInstallation = !replacing && activeDeviceId === input.installationId && existingDevice?.enabled === true;
+    const registrationEpoch = sameInstallation
+      ? asNumber(existingDevice.registrationEpoch, 1)
+      : Math.max(oldEpoch, asNumber(existingDevice?.registrationEpoch)) + 1;
 
     const device: DocData = {
       deviceId: input.installationId,
@@ -95,7 +101,7 @@ export async function registerDevice(
       appVersion: input.appVersion,
       enabled: true,
       registrationEpoch,
-      readiness: (existingDevice?.readiness as DocData | undefined) ?? EMPTY_READINESS,
+      readiness: sameInstallation ? existingDevice.readiness ?? EMPTY_READINESS : EMPTY_READINESS,
       lastContactAtMs: nowMs,
       createdAtMs: existingDevice ? asNumber(existingDevice.createdAtMs, nowMs) : nowMs,
       updatedAtMs: nowMs,
@@ -103,14 +109,12 @@ export async function registerDevice(
     store.set(devicePath, device);
 
     const policyRevision = replacing ? asNumber(current.policyRevision, 1) + 1 : asNumber(current.policyRevision, 1);
-    if (replacing) {
-      cancelOpenSession(store, asString(current.activeSessionId), nowMs, 'DEVICE_REPLACED');
-    }
 
     const nextReceiver: DocData = {
       ...(receiverDoc ?? { ...DEFAULT_POLICY }),
       displayName: asString(current.displayName, receiver.displayName),
       activeDeviceId: input.installationId,
+      activeInviteDigest: replacing ? null : (current.activeInviteDigest ?? null),
       armed: replacing ? false : asBool(current.armed),
       activeSessionId: replacing ? null : (current.activeSessionId ?? null),
       policyRevision,
@@ -140,7 +144,8 @@ export async function unregisterDevice(
     if (!device || asString(device.ownerUid) !== receiver.uid) fail('NOT_FOUND');
 
     const receiverDoc = await store.get(`${PATHS.receivers}/${receiver.uid}`);
-    cancelOpenSession(store, asString(receiverDoc?.activeSessionId), nowMs, 'DEVICE_UNREGISTERED');
+    if (receiverDoc?.activeDeviceId !== deviceId) fail('PRECONDITION', 'That installation is no longer active.');
+    await cancelOpenSession(store, receiverDoc, nowMs, 'DEVICE_UNREGISTERED');
 
     store.set(`${PATHS.devices}/${deviceId}`, {
       enabled: false,
@@ -152,6 +157,7 @@ export async function unregisterDevice(
     const policyRevision = asNumber(receiverDoc?.policyRevision, 1) + 1;
     store.set(`${PATHS.receivers}/${receiver.uid}`, {
       activeDeviceId: null,
+      activeInviteDigest: null,
       armed: false,
       activeSessionId: null,
       policyRevision,

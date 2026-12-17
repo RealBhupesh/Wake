@@ -13,7 +13,6 @@ import app.wakemate.privatealarm.app.wakeMate
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Receives the data-only alarm command. This service only validates and reserves;
@@ -26,11 +25,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 class WakeMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
-        runBlocking {
-            withTimeoutOrNull(15_000) {
-                runCatching { application.wakeMate.container.repository.registerDevice(token) }
-            }
-        }
+        // Retrieve the current token at execution time. A stale WorkManager retry
+        // must never overwrite a newer token or replace another owner's phone.
+        app.wakemate.privatealarm.work.TokenWorker.enqueue(application)
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
@@ -41,26 +38,24 @@ class WakeMessagingService : FirebaseMessagingService() {
         when (val parsed = RemoteCommandValidator.parse(data)) {
             is CommandCheck.Rejected -> return
             is CommandCheck.Accepted -> runBlocking {
-                withTimeoutOrNull(15_000) { handle(parsed.command) }
+                runCatching { handle(parsed.command, message.priority == RemoteMessage.PRIORITY_HIGH) }
+                    .onFailure { AlarmNotifications.degraded(this@WakeMessagingService, "Could not verify the wake-up request.") }
             }
         }
     }
 
-    private suspend fun handle(command: RemoteCommand) {
+    private suspend fun handle(command: RemoteCommand, highPriority: Boolean) {
         val repository = application.wakeMate.container.repository
-        val now = System.currentTimeMillis()
-        val reservation = repository.reserveAttempt(command, now)
-        if (!reservation.reserved) {
-            repository.queueAck(command.sessionId, command.attemptId, "REJECTED", now, reservation.reason)
+        if (!repository.reserveAttempt(command)) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !highPriority) {
+            repository.transition(command.attemptId, "FAILED", "priority_downgraded")
+            AlarmNotifications.degraded(this, "Delivery was delayed. Check your backup alarm.")
             return
         }
-        repository.queueAck(command.sessionId, command.attemptId, "RECEIVED", now, null)
-
         val intent = Intent(this, AlarmPlaybackService::class.java).apply {
             action = AlarmPlaybackService.ACTION_START
             putExtra(AlarmPlaybackService.EXTRA_SESSION_ID, command.sessionId)
             putExtra(AlarmPlaybackService.EXTRA_ATTEMPT_ID, command.attemptId)
-            putExtra(AlarmPlaybackService.EXTRA_RING_SECONDS, command.maxRingSeconds)
         }
         try {
             ContextCompat.startForegroundService(this, intent)
@@ -68,9 +63,7 @@ class WakeMessagingService : FirebaseMessagingService() {
             val blocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 error is ForegroundServiceStartNotAllowedException
             val reason = if (blocked) "foreground_service_blocked" else "service_start_failed"
-            val at = System.currentTimeMillis()
-            repository.finishAttempt(command.attemptId, "FAILED", reason, at)
-            repository.queueAck(command.sessionId, command.attemptId, "FAILED", at, reason)
+            repository.transition(command.attemptId, "FAILED", reason)
             AlarmNotifications.degraded(
                 this,
                 "Android did not allow the alarm to start. Open WakeMate and check setup.",

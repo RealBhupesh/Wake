@@ -1,97 +1,45 @@
-# Setup checklist
+# Private setup checklist
 
-One page, in order, for setting WakeMate up from a phone. Every variable the code
-reads appears here with where its value comes from. `.env.example` is the same list
-with placeholders; this page adds the order and the verification step.
+Start from a reviewed commit. The [release gates](release.md) distinguish
+a local demonstration from a working internet alarm. Configure one dedicated
+Firebase project, two accounts, one HTTPS website/API and the Android app.
+Nothing in CI provisions accounts, enables billing, signs a release or deploys.
 
-Nothing here creates a project, enables billing or deploys on its own.
+## 1. Firebase and policy
 
-## 1. Firebase project
+- [ ] Install Node 22 and run `npm ci` at the root. Use a **dedicated** project on Firebase Spark. Do not enable billing or Cloud Functions.
+- [ ] Enable email/password authentication. Create Firestore in production mode (planned region: `asia-south1`).
+- [ ] Review the target project ID, rules and indexes. As project owner, run `npx firebase login`, then `npx firebase deploy --project YOUR_PROJECT_ID --only firestore:rules,firestore:indexes`. Wait for the indexes to be ready.
+- [ ] In Firebase project settings, register the web app and Android package `app.wakemate.privatealarm`. Keep both client configurations separate from Admin credentials.
 
-- [ ] <https://console.firebase.google.com> -> Add project. Spark plan. No billing.
-- [ ] Authentication -> Sign-in method -> Email/Password -> Enable.
+## 2. Server, clients and secrets
 
-## 2. Firestore
+- [ ] Follow the [configuration table](deployment.md) and [.env.example](../.env.example). Use distinct, randomly generated invite and reconciliation secrets. An example generator for each is `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"` in a private terminal.
+- [ ] Store server-only secrets in protected production settings. Keep the Firebase Admin credential out of the repository, chat, CI, screenshots and build artifacts.
+- [ ] Set the public web configuration at build time. Add the deployed hostname to Firebase Authentication's authorized domains. Add any custom HTTPS origin to `WAKEMATE_ALLOWED_ORIGINS`.
+- [ ] Deploy the reviewed sender and API together from the repository root. Check anonymous API responses and the browser preflight before using real accounts.
 
-- [ ] Build -> Firestore Database -> Create database -> production mode -> `asia-south1`.
-- [ ] From a laptop: `npx firebase login`, `npx firebase use --add` (writes
-      `.firebaserc`, gitignored; `.firebaserc.example` shows the shape), then
-      `npx firebase deploy --only firestore:rules,firestore:indexes`.
+## 3. Private accounts
 
-`.firebaserc` is JSON, so it cannot carry comments. Its only content is the project
-alias, and the alias name (`default`, `dev`) is what every `firebase` command uses.
-
-## 3. Server secrets (Vercel -> Settings -> Environment Variables)
-
-| Variable | Where the value comes from | Required |
-|---|---|---|
-| `FIREBASE_SERVICE_ACCOUNT_JSON` | Firebase -> Project settings -> Service accounts -> Generate new private key, then `base64 -w0 that.json` | yes |
-| `FIREBASE_PROJECT_ID` | the same JSON (`project_id`), only if you prefer the three-part form | alt |
-| `FIREBASE_CLIENT_EMAIL` | the same JSON (`client_email`), same note | alt |
-| `FIREBASE_PRIVATE_KEY` | the same JSON (`private_key`), same note | alt |
-| `WAKEMATE_INVITE_HMAC_KEY` | your own: `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"` | yes |
-| `WAKEMATE_CRON_SECRET` | your own, 16+ characters, same command | yes |
-| `WAKEMATE_ALLOWED_ORIGINS` | extra browser origins, comma separated; usually empty | no |
-
-Delete the downloaded JSON after base64-ing it. It must never enter git, the web
-bundle, the APK, a screenshot or a chat.
-
-## 4. Accounts
-
-- [ ] From a laptop with the service account in the environment:
+Only after verifying both people's identities and consent, provide
+`FIREBASE_SERVICE_ACCOUNT_JSON` privately as raw JSON or base64 in an
+interactive local shell, then replace the placeholders below:
 
 ```bash
-export FIREBASE_SERVICE_ACCOUNT_JSON="$(base64 -w0 service-account.json)"
 node --experimental-strip-types scripts/provision-users.ts \
-  --receiver-email you@example.com --controller-email friend@example.com --generate
+  --project YOUR_PROJECT_ID \
+  --receiver-email you@example.com --controller-email friend@example.com \
+  --receiver-name Alex --controller-name Sam --generate
+unset FIREBASE_SERVICE_ACCOUNT_JSON
 ```
 
-Each generated password is printed once. Save both in a password manager.
+- [ ] Save generated passwords privately; each is shown once. Do not record the terminal. If a previous run was interrupted, inspect Auth and membership before retrying.
+- [ ] Existing authorized accounts with matching roles remain unchanged. Disabled, unknown or mismatched existing accounts require identity review; the script does not grant access just because an email matches.
+- [ ] Sign in again to refresh claims. Run the [authenticated smoke check](release.md) for each role without exposing the ID tokens.
 
-## 5. Web app
+## 4. Connect the phones
 
-- [ ] Firebase -> Project settings -> General -> Your apps -> Web app. Copy the four
-      public values into Vercel (or `web/.env.local`).
-
-| Variable | Source |
-|---|---|
-| `VITE_FIREBASE_API_KEY` | the web app config (`apiKey`) |
-| `VITE_FIREBASE_AUTH_DOMAIN` | the web app config (`authDomain`) |
-| `VITE_FIREBASE_PROJECT_ID` | the web app config (`projectId`) |
-| `VITE_FIREBASE_APP_ID` | the web app config (`appId`) |
-| `VITE_API_BASE_URL` | leave empty when Vercel serves the API too |
-
-- [ ] Authentication -> Settings -> Authorised domains -> add the Vercel domain.
-
-## 6. Android app
-
-- [ ] Firebase -> Add app -> Android -> package `app.wakemate.privatealarm`.
-- [ ] Add the release keystore's SHA-1 (`keytool -list -v -keystore wakemate-release.jks`).
-- [ ] Download `google-services.json` into `android/app/` (gitignored).
-- [ ] Create the keystore and `android/keystore.properties` from
-      `android/keystore.properties.example` (`storeFile`, `storePassword`,
-      `keyAlias`, `keyPassword`).
-- [ ] Build with the API origin baked in:
-      `./gradlew :app:assembleRelease -Pwakemate.apiBaseUrl=https://your-app.vercel.app`
-
-## 7. Deploy and verify
-
-- [ ] Import the repo in Vercel, set the variables above, deploy.
-- [ ] `bash scripts/verify-config.sh` (no tracked secrets, config present).
-- [ ] `WAKEMATE_API_BASE_URL=https://your-app.vercel.app WAKEMATE_ID_TOKEN=... node --experimental-strip-types scripts/smoke-test.ts`
-- [ ] Install the PWA on the iPhone (Share -> Add to Home Screen) and sign in.
-- [ ] Install the APK on the iQOO, sign in, run the setup checklist, pair, arm.
-- [ ] Run `docs/iqoo-device-test.md`, including two overnight nights.
-
-## Every variable, in one list
-
-Server: `FIREBASE_SERVICE_ACCOUNT_JSON` (or `FIREBASE_PROJECT_ID`,
-`FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`), `WAKEMATE_INVITE_HMAC_KEY`,
-`WAKEMATE_CRON_SECRET`, `WAKEMATE_ALLOWED_ORIGINS`.
-Web build: `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`,
-`VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID`, `VITE_API_BASE_URL`.
-Android build: Gradle property `wakemate.apiBaseUrl`, `android/app/google-services.json`,
-`android/keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`).
-Scripts: `WAKEMATE_API_BASE_URL`, `WAKEMATE_ID_TOKEN`, `WAKEMATE_API_BASE_URL_ANDROID`.
-Files never committed: `.env`, `web/.env.local`, `.firebaserc`,
-`android/keystore.properties`, `*.jks`, `android/app/google-services.json`.
+- [ ] Use the stable HTTPS API origin and Android client config to [build and install the receiver](install-android.md). Keep the signing key offline and backed up.
+- [ ] Complete Android setup, including an audible local test. Open [the sender in Safari](install-iphone.md). Neither phone needs to join the other's Wi-Fi.
+- [ ] Generate an Android pairing code. Enter it on the iPhone, approve the correct person on Android, set the time window, and arm separately. Check disarm and revocation.
+- [ ] Record the [iQOO acceptance tests](iqoo-device-test.md) over two nights. Keep another alarm set.

@@ -1,42 +1,59 @@
 rules_version = '2';
 
-// WakeMate: deny by default. Clients read only the two client-safe projection
-// views, and only where they are a participant on that document. Every mutation
+// WakeMate: deny by default. Clients get only their own membership and the
+// two projections for their current pairing, by document ID. Every mutation
 // goes through the API, which uses the Admin SDK and enforces authorization
 // itself. Device tokens, invites, sessions, the outbox and rate limits are
 // server-only and have no client read path at all.
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function signedIn() {
-      return request.auth != null;
+    function member(uid) {
+      return get(/databases/$(database)/documents/members/$(uid)).data;
     }
 
-    // Custom claims are set only by the provisioning script.
-    function approved() {
-      return signedIn() && request.auth.token.approved == true;
+    // Claims may outlive a membership change. Require the provisioned role
+    // on both the ID token and the current membership record.
+    function approvedAs(role) {
+      return request.auth != null && request.auth.token.approved == true &&
+        request.auth.token.role == role && member(request.auth.uid).role == role &&
+        member(request.auth.uid).enabled == true;
     }
 
-    function isParticipant(data) {
-      return approved() && (
-        request.auth.uid == data.receiverUid ||
-        request.auth.uid == data.controllerUid
-      );
+    function participant(data) {
+      return request.auth != null &&
+        ((request.auth.uid == data.receiverUid && approvedAs('receiver')) ||
+         (request.auth.uid == data.controllerUid && approvedAs('controller')));
+    }
+
+    function currentPair(data, pairId, status) {
+      let pair = get(/databases/$(database)/documents/pairs/$(pairId)).data;
+      let phone = get(/databases/$(database)/documents/receivers/$(data.receiverUid)).data;
+      let sender = member(data.controllerUid);
+      let owner = member(data.receiverUid);
+      return pair.receiverUid == data.receiverUid && pair.controllerUid == data.controllerUid &&
+        pair.status == status && sender.enabled == true && sender.role == 'controller' &&
+        owner.enabled == true && owner.role == 'receiver' && sender.activePairId == pairId &&
+        ((status == 'ACTIVE' && phone.activePairId == pairId) ||
+         (status == 'PENDING' && phone.pendingPairId == pairId));
     }
 
     match /pairViews/{pairId} {
-      allow get, list: if isParticipant(resource.data);
-      allow create, update, delete: if false;
+      allow get: if participant(resource.data) && pairId == resource.data.pairId &&
+        currentPair(resource.data, pairId, resource.data.status);
+      allow list, create, update, delete: if false;
     }
 
     match /sessionViews/{sessionId} {
-      allow get, list: if isParticipant(resource.data);
-      allow create, update, delete: if false;
+      allow get: if participant(resource.data) && sessionId == resource.data.sessionId &&
+        currentPair(resource.data, resource.data.pairId, 'ACTIVE');
+      allow list, create, update, delete: if false;
     }
 
     // A member may read their own membership record (role and display name).
     match /members/{uid} {
-      allow get: if signedIn() && request.auth.uid == uid;
+      allow get: if request.auth != null && request.auth.uid == uid &&
+        resource.data.role in ['receiver', 'controller'] && approvedAs(resource.data.role);
       allow list, create, update, delete: if false;
     }
 

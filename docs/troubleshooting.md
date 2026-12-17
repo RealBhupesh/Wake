@@ -68,19 +68,32 @@ controller trigger a cooldown; wait, then create a new code on the phone.
 Working as designed: 30 seconds between attempts, five attempts per session, ten
 accepted attempts per day.
 
+## Outbox retention
+
+In a private operator shell with the project-matching
+`FIREBASE_SERVICE_ACCOUNT_JSON`, preview a bounded batch:
+
+```bash
+node --experimental-strip-types scripts/retention.ts --project YOUR_PROJECT_ID --limit 50
+```
+
+Dry-run is the default. Only after verifying the exact project, cutoff, and
+candidate count, repeat in an interactive terminal with `--apply` if approved.
+At most 100 rows can be inspected in one run. Only outbox records whose expiry,
+lease and last update are all at least 30 days old qualify. A concurrent change
+aborts the entire batch; repeat the dry run before retrying. It is **not** a
+scheduler or a user-deletion tool. See [retention](data-model.md#retention).
+
 ## Deleting a person's data
 
-Private operator procedure, run by the owner with the service account:
-
-1. Revoke the pairing (the app's Unpair button, or `revokePair`).
-2. Delete `sessions/*`, `dispatchOutbox/*`, `requestKeys/*`, `rateLimits/*`,
-   `counters/*`, `invites/*` for that pair.
-3. Delete `devices/*`, `receivers/{uid}`, `members/{uid}`, `pairViews/*`,
-   `sessionViews/*`.
-4. Delete the Auth user.
-
-Subcollections are not deleted with their parent document; delete
-`sessions/{id}/attempts/*` explicitly.
+Treat this as a separate, authorized operator procedure. Disarm and revoke
+access first. Verify identity, project and scope. Inventory the affected
+user's Auth account, membership, device tokens, receiver, invitations,
+pairings, views, counters and session history before removal. Include all
+nested attempts, outbox records, request keys and rate limits tied to that
+identity; preserve unrelated users and resolve shared records explicitly.
+Verify the result and handle backups and local device data separately.
+There is no built-in full-account deletion command.
 
 ## Useful signals
 

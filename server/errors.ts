@@ -71,7 +71,7 @@ const DEFAULT_MESSAGE: Record<ErrorReason, string> = {
   COOLDOWN: 'A new attempt is allowed shortly.',
   SESSION_LIMIT: 'This wake-up has used all its attempts.',
   DAILY_LIMIT: 'The daily limit for remote wake-ups has been reached.',
-  ALREADY_RINGING: 'The alarm is already ringing.',
+  ALREADY_RINGING: 'A wake-up is already in progress. Check for a response from the phone.',
   ALREADY_AWAKE: 'He already confirmed he is awake.',
   CONFLICT: 'That request conflicts with the current state.',
   INVALID_TOKEN: 'The phone needs to be registered again.',

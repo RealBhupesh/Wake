@@ -2,7 +2,7 @@ import type { Firestore } from 'firebase-admin/firestore';
 import { Member } from './auth';
 import { LIMITS, PATHS } from './config';
 import { fail } from './errors';
-import { policyFromReceiver } from './sessions';
+import { policyFromReceiver, sessionViewFromAttempt } from './sessions';
 import { DocData, TxStore, asBool, asNumber, asString, withTransaction } from './store';
 import { isValidTimeZone, normalizeDays } from './time';
 
@@ -73,49 +73,38 @@ export async function setPolicy(
       const deviceId = asString(receiverDoc.activeDeviceId);
       if (!pairId || !deviceId) fail('PRECONDITION', 'Pair a friend and register this phone before arming.');
       const pair = await store.get(`${PATHS.pairs}/${pairId}`);
-      if (!pair || asString(pair.status) !== 'ACTIVE') fail('PAIR_REVOKED');
+      if (!pair || pair.receiverUid !== receiver.uid || asString(pair.status) !== 'ACTIVE') fail('PAIR_REVOKED');
       const device = await store.get(`${PATHS.devices}/${deviceId}`);
-      if (!device || !asBool(device.enabled)) fail('DEVICE_NOT_READY');
+      if (!device || device.ownerUid !== receiver.uid || !asBool(device.enabled) || !asBool(device.fcmTokenValid)) fail('DEVICE_NOT_READY');
       const readiness = (device.readiness ?? {}) as DocData;
       if (!asBool(readiness.ready)) fail('DEVICE_NOT_READY', 'Finish the setup checklist before arming.');
     }
 
     const policyRevision = currentRevision + 1;
-    const next: DocData = { ...merged, policyRevision, updatedAtMs: nowMs };
+    const sessionId = asString(receiverDoc.activeSessionId);
+    const session = sessionId ? await store.get(`${PATHS.sessions}/${sessionId}`) : null;
+    const changedWindow = current.timezone !== timezone || current.startMinute !== merged.startMinute ||
+      current.endMinute !== merged.endMinute || current.allowedDays.join() !== allowedDays.join();
+    // An awake acknowledgement survives unrelated volume/preference changes.
+    // Re-arming after disarm or deliberately editing hours opens a new window.
+    const keepConfirmation = merged.armed && !changedWindow && session?.status === 'AWAKE_CONFIRMED';
+    const next: DocData = {
+      ...merged, policyRevision, updatedAtMs: nowMs, activeSessionId: keepConfirmation ? sessionId : null,
+    };
     store.set(`${PATHS.receivers}/${receiver.uid}`, next, { merge: true });
-
-    if (!merged.armed) {
-      const sessionId = asString(receiverDoc.activeSessionId);
-      if (sessionId) {
-        store.set(`${PATHS.sessions}/${sessionId}`, {
-          status: 'CANCELED',
-          terminalReason: 'DISARMED',
-          nextRetryAtMs: null,
-          updatedAtMs: nowMs,
-        }, { merge: true });
-        store.set(`${PATHS.sessionViews}/${sessionId}`, {
-          sessionId,
-          pairId: asString(receiverDoc.activePairId),
-          receiverUid: receiver.uid,
-          controllerUid: '',
-          status: 'CANCELED',
-          attemptCount: 0,
-          maxAttempts: LIMITS.maxAttemptsPerSession,
-          nextRetryAtMs: null,
-          expiresAtMs: 0,
-          policyRevision,
-          activeAttempt: null,
-          confirmedAtMs: null,
-          terminalReason: 'DISARMED',
-          updatedAtMs: nowMs,
-        });
-      }
-      store.set(`${PATHS.receivers}/${receiver.uid}`, { activeSessionId: null }, { merge: true });
+    if (session?.status === 'OPEN') {
+      const canceled = {
+        ...session, status: 'CANCELED', terminalReason: merged.armed ? 'POLICY_CHANGED' : 'DISARMED',
+        nextRetryAtMs: null, updatedAtMs: nowMs,
+      };
+      store.set(`${PATHS.sessions}/${sessionId}`, canceled);
+      store.set(`${PATHS.sessionViews}/${sessionId}`, sessionViewFromAttempt(canceled, null));
     }
 
     const pairId = asString(receiverDoc.activePairId);
     if (pairId) {
       store.set(`${PATHS.pairViews}/${pairId}`, {
+        liveSessionId: next.activeSessionId,
         policy: {
           armed: merged.armed,
           allowedDays: merged.allowedDays,

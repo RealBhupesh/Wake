@@ -29,7 +29,7 @@ export function consumeFailure(
     ? current
     : { windowStartMs: nowMs, count: 0, cooldownUntilMs: current?.cooldownUntilMs ?? 0, expiresAtMs: 0 };
   const count = base.count + 1;
-  const blocked = count > limit;
+  const blocked = count >= limit;
   return {
     next: {
       windowStartMs: base.windowStartMs,

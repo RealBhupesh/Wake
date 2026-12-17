@@ -28,16 +28,18 @@ class FallbackReceiver : BroadcastReceiver() {
             try {
                 val authority = application.container.prefs.snapshot()
                 if (!authority.fallbackEnabled) return@launch
-                if (AlarmPlaybackService.isRinging()) return@launch
 
                 val now = System.currentTimeMillis()
-                val today = LocalDate.now(ZoneId.of(authority.timezone))
+                // Reschedule even if this occurrence overlaps an active remote alarm.
+                LocalFallbackScheduler.reschedule(context, authority, now + 60_000)
+                val local = with(application.container.repository) { authority.local() }
+                val today = RemoteCommandValidator.windowKey(local, now)
+                    ?: LocalDate.now(ZoneId.of(authority.timezone)).toString()
+                if (AlarmPlaybackService.isRinging() || authority.awakeWindow == today) return@launch
                 val start = Intent(context, AlarmPlaybackService::class.java).apply {
-                    action = AlarmPlaybackService.ACTION_START
-                    putExtra(AlarmPlaybackService.EXTRA_SESSION_ID, "fallback-$today")
+                    action = AlarmPlaybackService.ACTION_FALLBACK
+                    putExtra(AlarmPlaybackService.EXTRA_SESSION_ID, today)
                     putExtra(AlarmPlaybackService.EXTRA_ATTEMPT_ID, "fallback-$now")
-                    putExtra(AlarmPlaybackService.EXTRA_RING_SECONDS, authority.maxRingSeconds)
-                    putExtra(AlarmPlaybackService.EXTRA_SENDER, "Your fallback alarm")
                 }
                 try {
                     ContextCompat.startForegroundService(context, start)
@@ -45,7 +47,6 @@ class FallbackReceiver : BroadcastReceiver() {
                     AlarmNotifications.degraded(context, "The fallback alarm could not start.")
                 }
 
-                LocalFallbackScheduler.reschedule(context, authority, now + 60_000)
             } finally {
                 pending.finish()
             }

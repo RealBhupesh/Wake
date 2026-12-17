@@ -4,6 +4,7 @@ import { generatePairCode, hmacDigest, isValidCodeShape, newId, normalizeCode } 
 import { fail } from './errors';
 import { CounterDoc, consumeFailure, isBlocked } from './rateLimit';
 import { Member } from './auth';
+import { sessionViewFromAttempt } from './sessions';
 import { DocData, TxStore, asNumber, asString, withTransaction } from './store';
 
 export interface CreatePairCodeResult {
@@ -42,6 +43,12 @@ function pairViewData(pair: DocData): DocData {
   };
 }
 
+async function hasRegisteredPhone(store: TxStore, receiverUid: string, owner: DocData): Promise<boolean> {
+  const deviceId = asString(owner.activeDeviceId);
+  const device = deviceId ? await store.get(`${PATHS.devices}/${deviceId}`) : null;
+  return device?.enabled === true && device.ownerUid === receiverUid;
+}
+
 /** Owner-side invite creation. The plaintext code is returned once and never stored. */
 export async function createPairCode(
   db: Firestore,
@@ -56,7 +63,16 @@ export async function createPairCode(
 
   await withTransaction(db, async (store: TxStore) => {
     const receiverDoc = await store.get(`${PATHS.receivers}/${receiver.uid}`);
-    const previous = receiverDoc ? asString(receiverDoc.activeInviteDigest) : '';
+    if (!receiverDoc || !await hasRegisteredPhone(store, receiver.uid, receiverDoc)) {
+      fail('PRECONDITION', 'Register your phone first.');
+    }
+    if (receiverDoc.activePairId || receiverDoc.pendingPairId) {
+      fail('PRECONDITION', 'Resolve or remove the current pairing before creating another code.');
+    }
+    if (await store.get(`${PATHS.invites}/${digest}`)) {
+      fail('TEMPORARILY_UNAVAILABLE', 'Generate another code.');
+    }
+    const previous = asString(receiverDoc.activeInviteDigest);
     if (previous) {
       const previousInvite = await store.get(`${PATHS.invites}/${previous}`);
       if (previousInvite && asString(previousInvite.status) === 'OPEN') {
@@ -92,13 +108,15 @@ export async function redeemPairCode(
 ): Promise<RedeemResult> {
   const limitPath = `${PATHS.rateLimits}/invite:${controller.uid}`;
 
-  return withTransaction(db, async (store: TxStore) => {
+  // A thrown transaction rolls back its writes, including the failure
+  // counter. Commit invalid attempts and only then return the generic error.
+  const result = await withTransaction(db, async (store: TxStore) => {
     const bucket = await store.get(limitPath);
     if (isBlocked(bucket as CounterDoc | null, nowMs)) {
       fail('RATE_LIMITED', undefined, { nextRetryAtMs: asNumber(bucket?.cooldownUntilMs) });
     }
 
-    const recordFailure = (): void => {
+    const recordFailure = (): null => {
       const consumption = consumeFailure(
         bucket as CounterDoc | null,
         nowMs,
@@ -107,59 +125,42 @@ export async function redeemPairCode(
         limits.inviteCooldownMs,
       );
       store.set(limitPath, consumption.next as unknown as DocData);
+      return null;
     };
 
     const normalized = normalizeCode(rawCode);
     if (!isValidCodeShape(normalized)) {
-      recordFailure();
-      fail('INVALID_INVITE');
+      return recordFailure();
     }
 
     const digest = hmacDigest(normalized, secret);
     const invite = await store.get(`${PATHS.invites}/${digest}`);
     if (!invite) {
-      recordFailure();
-      fail('INVALID_INVITE');
+      return recordFailure();
     }
     if (asString(invite.status) !== 'OPEN') {
-      recordFailure();
-      fail('INVALID_INVITE');
+      return recordFailure();
     }
     if (asNumber(invite.expiresAtMs) <= nowMs) {
       store.set(`${PATHS.invites}/${digest}`, { status: 'EXPIRED', updatedAtMs: nowMs }, { merge: true });
-      recordFailure();
-      fail('INVALID_INVITE');
+      return recordFailure();
     }
 
     const receiverUid = asString(invite.receiverUid);
     if (!receiverUid || receiverUid === controller.uid) {
-      recordFailure();
-      fail('INVALID_INVITE');
+      return recordFailure();
     }
 
     const receiverDoc = await store.get(`${PATHS.receivers}/${receiverUid}`);
-    if (!receiverDoc) {
-      recordFailure();
-      fail('INVALID_INVITE');
+    const account = await store.get(`${PATHS.members}/${receiverUid}`);
+    if (!receiverDoc || account?.enabled !== true || account.role !== 'receiver' ||
+        !await hasRegisteredPhone(store, receiverUid, receiverDoc) || receiverDoc.activeInviteDigest !== digest ||
+        receiverDoc.activePairId || receiverDoc.pendingPairId) {
+      return recordFailure();
     }
-
-    const existingPairId = asString(receiverDoc.activePairId);
-    if (existingPairId) {
-      const existing = await store.get(`${PATHS.pairs}/${existingPairId}`);
-      if (existing && asString(existing.status) === 'ACTIVE' && asString(existing.controllerUid) === controller.uid) {
-        store.set(`${PATHS.invites}/${digest}`, {
-          status: 'CONSUMED',
-          consumedBy: controller.uid,
-          consumedAtMs: nowMs,
-          updatedAtMs: nowMs,
-        }, { merge: true });
-        return {
-          pairId: existingPairId,
-          status: 'ACTIVE',
-          receiverDisplayName: asString(receiverDoc.displayName, 'Receiver'),
-          alreadyPaired: true,
-        };
-      }
+    const sender = await store.get(`${PATHS.members}/${controller.uid}`);
+    if (!sender || sender.activePairId) {
+      fail('PRECONDITION', 'Remove your existing pairing before connecting to another phone.');
     }
 
     const pairId = newId();
@@ -202,6 +203,8 @@ export async function redeemPairCode(
       alreadyPaired: false,
     };
   });
+  if (!result) fail('INVALID_INVITE');
+  return result;
 }
 
 /** Receiver approval or rejection of a pending pairing. */
@@ -216,6 +219,11 @@ export async function resolvePair(
     const pair = await store.get(`${PATHS.pairs}/${pairId}`);
     if (!pair || asString(pair.receiverUid) !== receiver.uid) fail('NOT_FOUND');
     if (asString(pair.status) !== 'PENDING') fail('PRECONDITION', 'That pairing is not pending.');
+    const owner = await store.get(`${PATHS.receivers}/${receiver.uid}`);
+    const sender = await store.get(`${PATHS.members}/${asString(pair.controllerUid)}`);
+    if (owner?.pendingPairId !== pairId || sender?.activePairId !== pairId || owner.activePairId) {
+      fail('PRECONDITION', 'This pairing request is no longer current.');
+    }
     if (decision === 'reject') {
       const rejected: DocData = {
         ...pair,
@@ -231,6 +239,8 @@ export async function resolvePair(
       return { pairId, status: 'REJECTED', pairEpoch: asNumber(pair.pairEpoch) + 1 };
     }
 
+    if (!await hasRegisteredPhone(store, receiver.uid, owner)) fail('DEVICE_NOT_READY');
+    if (sender.enabled !== true || sender.role !== 'controller') fail('UNAPPROVED');
     const approved: DocData = {
       ...pair,
       status: 'ACTIVE',
@@ -242,6 +252,7 @@ export async function resolvePair(
     store.set(`${PATHS.pairViews}/${pairId}`, pairViewData(approved));
     store.set(`${PATHS.receivers}/${receiver.uid}`, {
       activePairId: pairId,
+      activeSessionId: null,
       pendingPairId: null,
       armed: false,
       updatedAtMs: nowMs,
@@ -267,47 +278,45 @@ export async function revokePair(
 
     const receiverUid = asString(pair.receiverUid);
     const controllerUid = asString(pair.controllerUid);
-    const receiverDoc = await store.get(`${PATHS.receivers}/${receiverUid}`);
-    const activeSessionId = receiverDoc ? asString(receiverDoc.activeSessionId) : '';
-
-    if (activeSessionId) {
-      const session = await store.get(`${PATHS.sessions}/${activeSessionId}`);
-      if (session && asString(session.status) === 'OPEN') {
-        const canceled: DocData = {
-          ...session,
-          status: 'CANCELED',
-          terminalReason: 'PAIR_REVOKED',
-          nextRetryAtMs: null,
-          updatedAtMs: nowMs,
+    if (pair.status !== 'ACTIVE' && pair.status !== 'PENDING') {
+      return { pairId, status: asString(pair.status), pairEpoch: asNumber(pair.pairEpoch) };
+    }
+    const ownerPath = `${PATHS.receivers}/${receiverUid}`;
+    const senderPath = `${PATHS.members}/${controllerUid}`;
+    const owner = await store.get(ownerPath);
+    const sender = await store.get(senderPath);
+    const current = owner?.activePairId === pairId;
+    const sessionId = current ? asString(owner?.activeSessionId) : '';
+    if (sessionId) {
+      const session = await store.get(`${PATHS.sessions}/${sessionId}`);
+      if (session?.pairId === pairId && session.status === 'OPEN') {
+        const canceled = {
+          ...session, status: 'CANCELED', terminalReason: 'PAIR_REVOKED',
+          nextRetryAtMs: null, updatedAtMs: nowMs,
         };
-        store.set(`${PATHS.sessions}/${activeSessionId}`, canceled);
-        store.set(`${PATHS.sessionViews}/${activeSessionId}`, {
-          ...canceled,
-          activeAttempt: null,
-          maxAttempts: LIMITS.maxAttemptsPerSession,
-        });
+        store.set(`${PATHS.sessions}/${sessionId}`, canceled);
+        store.set(`${PATHS.sessionViews}/${sessionId}`, sessionViewFromAttempt(canceled, null));
       }
     }
 
-    const revoked: DocData = {
-      ...pair,
-      status: 'REVOKED',
-      revokedAtMs: nowMs,
-      pairEpoch: asNumber(pair.pairEpoch) + 1,
-      updatedAtMs: nowMs,
+    const pairEpoch = asNumber(pair.pairEpoch) + 1;
+    const revoked = {
+      ...pair, status: 'REVOKED', pairEpoch, liveSessionId: null, revokedAtMs: nowMs, updatedAtMs: nowMs,
     };
     store.set(`${PATHS.pairs}/${pairId}`, revoked);
     store.set(`${PATHS.pairViews}/${pairId}`, pairViewData(revoked));
-    store.set(`${PATHS.receivers}/${receiverUid}`, {
-      armed: false,
-      activePairId: null,
-      activeSessionId: null,
-      pendingPairId: null,
-      policyRevision: asNumber(receiverDoc?.policyRevision, 1) + 1,
-      updatedAtMs: nowMs,
-    }, { merge: true });
-    store.set(`${PATHS.members}/${controllerUid}`, { activePairId: null, updatedAtMs: nowMs }, { merge: true });
-
-    return { pairId, status: 'REVOKED', pairEpoch: asNumber(pair.pairEpoch) + 1 };
+    if (current) {
+      store.set(ownerPath, {
+        armed: false, activePairId: null, activeSessionId: null,
+        policyRevision: asNumber(owner?.policyRevision, 1) + 1, updatedAtMs: nowMs,
+      }, { merge: true });
+    }
+    if (owner?.pendingPairId === pairId) {
+      store.set(ownerPath, { pendingPairId: null, updatedAtMs: nowMs }, { merge: true });
+    }
+    if (sender?.activePairId === pairId) {
+      store.set(senderPath, { activePairId: null, updatedAtMs: nowMs }, { merge: true });
+    }
+    return { pairId, status: 'REVOKED', pairEpoch };
   });
 }

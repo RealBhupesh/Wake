@@ -1,5 +1,13 @@
 package app.wakemate.privatealarm.app
 
+import androidx.activity.compose.BackHandler
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import app.wakemate.privatealarm.alarms.AlarmPlaybackService
 import android.Manifest
 import android.app.NotificationManager
 import android.content.Intent
@@ -46,79 +54,79 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
-    private val notificationPermission = registerForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        viewModelRef?.setReadiness(
-            ReadinessPayload(
-                notifications = granted,
-                foregroundService = true,
-                fullScreen = app.wakemate.privatealarm.alarms.AlarmNotifications.canUseFullScreen(this),
-                exactAlarm = LocalFallbackScheduler.canScheduleExact(this),
-            ),
-        )
-    }
+    private val receiver: AppViewModel by viewModels()
+    private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { receiver.onResume() }
 
-    private var viewModelRef: AppViewModel? = null
+    override fun onResume() {
+        super.onResume()
+        receiver.onResume()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestNotificationPermissionIfNeeded()
-
         setContent {
             WakeMateTheme {
-                val viewModel: AppViewModel = viewModel()
-                viewModelRef = viewModel
-                val state by viewModel.state.collectAsState()
-                var screen by rememberSaveable { mutableStateOf("home") }
-                var setupDone by rememberSaveable { mutableStateOf(false) }
-
-                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    when {
-                        !state.signedIn -> WelcomeScreen(
-                            busy = state.busy,
-                            error = state.error,
-                            onSignIn = viewModel::signIn,
-                        )
-
-                        !state.approved -> NotApproved(onSignOut = viewModel::signOut)
-
-                        !setupDone -> SetupScreen(
-                            readiness = state.readiness ?: defaultReadiness(),
-                            onReadiness = viewModel::setReadiness,
-                            onTestAlarm = viewModel::testAlarm,
-                            onContinue = {
+                val state by receiver.state.collectAsState()
+                val active by AlarmPlaybackService.active.collectAsState()
+                var screen by rememberSaveable(state.signedIn) { mutableStateOf("home") }
+                var setupDone by rememberSaveable(state.signedIn) { mutableStateOf(false) }
+                val inSetup = !state.configured || (state.approved && (screen == "setup" ||
+                    (!setupDone && state.authority?.hasAuthority != true)))
+                val canGoBack = state.approved && screen != "home"
+                LaunchedEffect(state.authority?.hasAuthority) {
+                    if (state.authority?.hasAuthority == true) setupDone = true
+                }
+                BackHandler(enabled = canGoBack) { screen = "home" }
+                LaunchedEffect(screen, state.pairCode?.code, state.approved) {
+                    if (screen == "pairing" && state.approved) {
+                        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                            receiver.syncFromServer()
+                            while (receiver.state.value.pairCode != null) {
+                                kotlinx.coroutines.delay(5_000)
+                                receiver.syncFromServer()
+                            }
+                        }
+                    }
+                }
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    Column(Modifier.safeDrawingPadding().imePadding()) {
+                        if (active != null) {
+                            Button(onClick = { AlarmPlaybackService.stop(this@MainActivity, active) }) { Text("Stop alarm") }
+                        }
+                        if (state.authority?.armed == true && (screen != "home" || !state.approved || inSetup)) {
+                            TextButton(onClick = { receiver.setArmed(false) }) { Text("Disable remote wake-ups now") }
+                        }
+                        if (canGoBack) TextButton(onClick = { screen = "home" }) { Text("Back to Home") }
+                        if (state.replaceDevice) {
+                            Text("A different phone is registered. Replacing it disables that phone.")
+                            Button(onClick = { receiver.connect(replace = true) }, enabled = !state.busy) { Text("Replace registered phone") }
+                        }
+                        when {
+                            state.loading -> Text("Opening WakeMate…")
+                            inSetup -> SetupScreen(state, ::openSetting, receiver::testAlarm) {
                                 setupDone = true
-                                viewModel.syncFromServer()
-                            },
-                        )
-
-                        else -> when (screen) {
-                            "pairing" -> PairingScreen(
-                                state = state,
-                                onCreateCode = viewModel::createPairCode,
-                                onResolve = viewModel::resolvePair,
-                                onRevoke = viewModel::revokePair,
+                                screen = "home"
+                                receiver.onResume()
+                            }
+                            !state.signedIn -> WelcomeScreen(state.busy, state.error, receiver::signIn)
+                            !state.approved -> {
+                                Text(state.error ?: "Checking your receiver account…", Modifier.padding(20.dp))
+                                if (!state.busy) Button(onClick = { receiver.connect() }) { Text("Retry") }
+                                TextButton(onClick = receiver::signOut) { Text("Sign out") }
+                            }
+                            screen == "pairing" -> PairingScreen(
+                                state, receiver::createPairCode, receiver::resolvePair, receiver::revokePair,
+                                receiver::syncFromServer, receiver::expireCode,
                             )
-
-                            "settings" -> SettingsScreen(
-                                state = state,
-                                onSave = viewModel::updateWindow,
-                                onSignOut = viewModel::signOut,
+                            screen == "settings" -> SettingsScreen(
+                                state, receiver::updateWindow, receiver::saveFallback, receiver::signOut,
                             )
-
-                            "diagnostics" -> DiagnosticsScreen(state = state, onSync = viewModel::syncFromServer)
-                            "history" -> HistoryScreen(state = state)
-
+                            screen == "diagnostics" -> DiagnosticsScreen(state) { receiver.connect() }
+                            screen == "history" -> HistoryScreen(state)
                             else -> HomeScreen(
-                                state = state,
-                                onToggleArmed = viewModel::setArmed,
-                                onTestAlarm = viewModel::testAlarm,
-                                onOpenPairing = { screen = "pairing" },
-                                onOpenSettings = { screen = "settings" },
-                                onOpenDiagnostics = { screen = "diagnostics" },
-                                onOpenHistory = { screen = "history" },
-                                onSync = viewModel::syncFromServer,
+                                state, receiver::setArmed, receiver::testAlarm, { screen = "pairing" },
+                                { screen = "settings" }, { screen = "diagnostics" }, { screen = "history" },
+                                { receiver.connect() }, { screen = "setup" },
                             )
                         }
                     }
@@ -127,49 +135,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun defaultReadiness(): ReadinessPayload {
-        val notifications = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        } else {
-            getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true
-        }
-        return ReadinessPayload(
-            notifications = notifications,
-            foregroundService = true,
-            fullScreen = app.wakemate.privatealarm.alarms.AlarmNotifications.canUseFullScreen(this),
-            exactAlarm = LocalFallbackScheduler.canScheduleExact(this),
-        )
-    }
-
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    private fun openSetting(key: String) {
+        val uri = Uri.fromParts("package", packageName, null)
+        val detail = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri)
+        val target = when (key) {
+            "notifications" -> {
+                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    return
+                }
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
             }
+            "full" -> if (Build.VERSION.SDK_INT >= 34) Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, uri) else detail
+            "exact" -> if (Build.VERSION.SDK_INT >= 31) Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, uri) else detail
+            "sound" -> Intent(Settings.ACTION_SOUND_SETTINGS)
+            else -> detail
         }
-    }
-
-    private fun openAppSettings() {
-        startActivity(
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
-        )
-    }
-}
-
-@Composable
-private fun NotApproved(onSignOut: () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text("This account is not approved for WakeMate.", style = MaterialTheme.typography.headlineSmall)
-        Text(
-            "Ask the owner to provision it, then sign in again.",
-            style = MaterialTheme.typography.bodyLarge,
-        )
-        TextButton(onClick = onSignOut) { Text("Sign out") }
+        runCatching { startActivity(target) }.onFailure { runCatching { startActivity(detail) } }
     }
 }

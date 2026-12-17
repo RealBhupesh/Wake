@@ -87,10 +87,26 @@ export function cronSecret(): string | null {
   return secret.length >= 16 ? secret : null;
 }
 
-export function allowedOrigins(): string[] {
-  const configured = (process.env.WAKEMATE_ALLOWED_ORIGINS ?? '')
-    .split(',')
-    .map((value) => value.trim())
-    .filter((value) => value.length > 0);
-  return configured;
+/** Never infer trusted origins from a request's Host or forwarded headers. */
+export function allowedOrigins(env: NodeJS.ProcessEnv = process.env): string[] {
+  const development = (env.VERCEL_ENV ?? env.NODE_ENV) === 'development';
+  const origins = new Set(development
+    ? ['http://localhost:5173', 'http://localhost:3000', 'http://127.0.0.1:5173']
+    : []);
+  const configured = (env.WAKEMATE_ALLOWED_ORIGINS ?? '').split(',');
+  for (const host of [env.VERCEL_URL, env.VERCEL_PROJECT_PRODUCTION_URL]) {
+    if (host && /^[a-z0-9.-]+$/i.test(host)) configured.push('https://' + host);
+  }
+  for (const candidate of configured) {
+    const value = candidate.trim();
+    if (!/^https:\/\/[a-z0-9.-]+(?::\d+)?\/?$/i.test(value)) continue;
+    try {
+      const url = new URL(value);
+      if (!development && /(^|\.)localhost\.?$|^127\.|^0\.0\.0\.0$/.test(url.hostname)) continue;
+      origins.add(url.origin);
+    } catch {
+      // Invalid configuration does not grant access.
+    }
+  }
+  return [...origins];
 }

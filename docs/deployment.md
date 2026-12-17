@@ -1,71 +1,46 @@
-# Deployment
+# Internet deployment
 
-Two deployables: the Vercel project (PWA + API) and the Android app. Firebase hosts
-only data and auth in this setup.
+The iPhone sender and Android receiver can be on separate networks. The stable
+HTTPS site serves both the sender and API. Firebase handles authentication,
+Firestore and push messaging. Remote delivery requires connectivity and a
+configured receiver; it is not an emergency service. See [setup](setup-checklist.md)
+for the ordered steps and [release checks](release.md) before relying on it.
 
-## Vercel project
+## Configuration ownership
 
-1. Import the repository at <https://vercel.com/new>. Framework preset: **Other**
-   (`vercel.json` supplies the build).
-2. Build settings are already in `vercel.json`: install `npm ci && npm --prefix web ci`,
-   build `npm --prefix web run build`, output `web/dist`, functions `api/**/*.ts` at
-   15 s and 512 MB.
-3. Environment variables (Production and Preview):
-
-| Name | Value |
+| Where | Configuration |
 |---|---|
-| `FIREBASE_SERVICE_ACCOUNT_JSON` | base64 of the service account JSON |
-| `WAKEMATE_INVITE_HMAC_KEY` | 32+ random characters |
-| `WAKEMATE_CRON_SECRET` | 16+ random characters |
-| `WAKEMATE_ALLOWED_ORIGINS` | optional extra origins, comma separated |
-| `VITE_FIREBASE_API_KEY` | web config |
-| `VITE_FIREBASE_AUTH_DOMAIN` | web config |
-| `VITE_FIREBASE_PROJECT_ID` | web config |
-| `VITE_FIREBASE_APP_ID` | web config |
-| `VITE_API_BASE_URL` | leave empty (same origin) |
+| Vercel server only | `FIREBASE_SERVICE_ACCOUNT_JSON` (raw or base64) **or** `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` together. `WAKEMATE_INVITE_HMAC_KEY` (32+ random characters); separate `WAKEMATE_CRON_SECRET` (16+ if reconciliation enabled). |
+| API browser policy | `WAKEMATE_ALLOWED_ORIGINS`: comma-separated exact sender HTTPS origins, no paths or wildcards. Add custom domains explicitly, even for same-origin use. Trusted Vercel deployment and production URL variables are read automatically. Localhost is for development only. |
+| Sender build (public) | `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID` from the Firebase web app. Leave `VITE_API_BASE_URL` empty for same-origin. Rebuild after changes. |
+| Android build | Matching Firebase Android client config, HTTPS API origin and local signing key. See [Android](install-android.md). |
+| Automated checks | No real deployment, Firebase or signing credentials. The rules emulator uses a demo project. |
 
-Generate the two secrets with:
+Never use a `VITE_` variable for a secret. Base64 is not encryption.
+Do not give preview or untrusted branch builds access to production credentials;
+use an isolated test project or leave them unconfigured.
 
-```bash
-node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
-```
+## Deploy and verify
 
-4. Deploy. Then add the deployment domain to Firebase Authentication's authorised
-   domains and re-run the smoke test.
+1. Keep Firebase on Spark without enabling billing. Use the same project for Admin, both client registrations, Auth users and deployed Firestore rules/indexes. Review quotas before relying on the service.
+2. Import the **repository root** in Vercel with preset **Other** and Node 22. `vercel.json` defines dependency installation, sender build, `web/dist`, API functions and routing. Use a region near Firestore if available.
+3. Configure production values before deploying the reviewed commit. Add the site hostname to Firebase Authentication's authorized domains. Confirm API routes return JSON, not the single-page app's HTML.
+4. From a trusted shell, point `WAKEMATE_API_BASE_URL` at the canonical HTTPS origin and run the [release smoke test](release.md). Only use an ID token after independently verifying that origin.
+5. Install a receiver built for this exact API. A successful website build cannot update the URL or Firebase app inside an existing APK.
 
-### Region
+## Reconciliation
 
-Firestore is `asia-south1`. Set the Vercel function region to `bom1` (Mumbai) in the
-project settings so the API sits next to Firestore.
-
-### Outbox reconcile
-
-`POST /api/maintenance/reconcile` retries outbox rows whose inline dispatch did not
-finish and marks expired rows `EXPIRED`. It needs the `x-wakemate-cron-secret`
-header. The primary path is the inline dispatch inside `triggerAlarm`; this endpoint
-is only a safety net.
-
-```json
-{ "crons": [{ "path": "/api/maintenance/reconcile", "schedule": "0 4 * * *" }] }
-```
-
-Vercel Cron on the free plan runs at most once a day. If your plan cannot send the
-header, call the endpoint from any scheduler you control, or not at all.
-
-### Cost
-
-Firebase Spark plan, no Cloud Functions. Firestore's free tier is far above what two
-people use, FCM is free, and Vercel Hobby is free within its invocation allowance.
-Check the Firebase console usage page after the first week.
-
-## Android
-
-See `docs/install-android.md`. The APK must be built where a JDK 17 and the Android
-SDK exist: the owner's machine or CI. It cannot be built in this workspace.
+The sender request dispatches inline. The optional safety net is
+`POST /api/maintenance/reconcile` with an `x-wakemate-cron-secret` header
+matching the server secret. Use only a trusted scheduler capable of sending that
+header. A plain scheduled GET without the header does not authenticate.
+Expired rows must never wake the receiver. Infrequent cleanup cannot guarantee
+a retry within a short alarm validity window. No scheduler is installed by CI.
 
 ## Rollback
 
-- API/PWA: Vercel keeps every deployment; promote the previous one.
-- Rules: `npx firebase deploy --only firestore:rules` from the previous commit.
-- Android: reinstall the previous APK (same application id and signing key). A
-  downgrade keeps data; an uninstall clears it, including the pairing.
+Disarm remote wake first. Restore a compatible API and sender revision together;
+review Firestore rules and data compatibility before reverting rules. For Android,
+build the known-good revision with a higher version code and the same signing key.
+Do not count on an in-place downgrade. Re-run the smoke and device checks before
+rearming; use a separate clock until then.

@@ -23,7 +23,7 @@ class AlarmTonePlayer {
     @Volatile private var playing = false
     private var thread: Thread? = null
 
-    fun start(): Boolean {
+    fun start(onAudioWritten: () -> Unit, onFailure: () -> Unit): Boolean {
         if (playing) return true
         val sampleRate = 44_100
         val minBuffer = AudioTrack.getMinBufferSize(
@@ -59,19 +59,24 @@ class AlarmTonePlayer {
         return try {
             created.play()
             playing = true
-            thread = Thread({ pump(created, sampleRate) }, "wakemate-tone").apply {
+            thread = Thread({
+                runCatching { pump(created, sampleRate, onAudioWritten) }
+                if (playing && !Thread.currentThread().isInterrupted) onFailure()
+            }, "wakemate-tone").apply {
                 priority = Thread.MAX_PRIORITY
                 start()
             }
             true
         } catch (error: Throwable) {
+            playing = false
             release()
             false
         }
     }
 
-    private fun pump(audioTrack: AudioTrack, sampleRate: Int) {
+    private fun pump(audioTrack: AudioTrack, sampleRate: Int, onAudioWritten: () -> Unit) {
         val frame = ShortArray(2048)
+        var reported = false
         var elapsedFrames = 0L
         var phase = 0.0
         // Pattern: 440 Hz for 0.6 s, silence 0.25 s, 660 Hz for 0.6 s, silence 0.45 s.
@@ -89,7 +94,7 @@ class AlarmTonePlayer {
                     phase += 2.0 * PI * frequency / sampleRate
                     (sin(phase) * Short.MAX_VALUE * 0.55 * ramp).toInt().toShort()
                 } else {
-                    0
+                    0.toShort()
                 }
                 frame[index] = value
                 elapsedFrames += 1
@@ -100,7 +105,11 @@ class AlarmTonePlayer {
                 }
             }
             val written = audioTrack.write(frame, 0, frame.size)
-            if (written < 0) break
+            if (written <= 0) break
+            if (!reported && audioTrack.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                reported = true
+                onAudioWritten()
+            }
         }
     }
 
@@ -115,7 +124,10 @@ class AlarmTonePlayer {
         val current = track ?: return
         track = null
         runCatching {
-            if (current.playState == AudioTrack.PLAYSTATE_PLAYING) current.stop()
+            if (current.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                current.pause()
+                current.flush()
+            }
         }
         runCatching { current.release() }
     }

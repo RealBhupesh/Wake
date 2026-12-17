@@ -20,6 +20,8 @@ data class AttemptEntity(
     val policyRevision: Int,
     val deviceId: String,
     val state: String,
+    val pairId: String? = null,
+    val registrationEpoch: Int? = null,
     val startedAtMs: Long? = null,
     val endedAtMs: Long? = null,
     val terminalReason: String? = null,
@@ -39,4 +41,6 @@ data class AckEventEntity(
     val localOccurredAtMs: Long,
     val createdAtMs: Long,
     val submittedAtMs: Long? = null,
+    val reason: String? = null,
+    val deviceId: String? = null,
 )

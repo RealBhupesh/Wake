@@ -1,85 +1,69 @@
-# Install the Android app
+# Android receiver: build, sign and install
 
-The receiver app is native Kotlin. It must be built on a machine with a JDK 17 and
-the Android SDK. This repository was produced in an environment with **no Android
-SDK, no Gradle and no `javac`**, so the Android source here has never been compiled.
-Treat the first build as the moment it gets validated.
+Choose the build before installing:
 
-## Requirements
+- **Local debug** from [CI](release.md): tests the receiver UI and local alarm. It has no Firebase Android registration or deployed API. It cannot receive a remote wake.
+- **Connected debug**: built locally with the Firebase Android configuration and the deployed API origin. Use it for initial tests, not distribution.
+- **Signed release**: same project and origin, owner-controlled key and release checks. Only the [device test](iqoo-device-test.md) establishes what happens on the locked phone.
 
-| Tool | Version | Notes |
-|---|---|---|
-| JDK | 17 | AGP 8.7 requires 17 |
-| Android SDK | Platform 35, Build-Tools 35.x | `compileSdk`/`targetSdk` 35 |
-| Gradle | 8.9 | via the wrapper you generate below |
-| Android Studio | Ladybug or newer | optional but easiest |
+## Build
 
-Versions are pinned in `android/gradle/libs.versions.toml`. They were chosen from
-stable releases but **not verified against the official release notes** in this
-environment; check AGP, Kotlin, Compose BOM and the Firebase BOM before the first
-build and bump if the tooling complains.
-
-## Generate the Gradle wrapper
-
-The wrapper jar is a binary, so it is not committed. Generate it once:
+Use JDK 17, Android SDK Platform 35 and Build-Tools 34.0.0. Set `ANDROID_HOME` to the SDK directory. Gradle 8.9 is pinned by the checked-in wrapper and distribution checksum; **do not regenerate it**. Run from the repository root:
 
 ```bash
-cd android
-gradle wrapper --gradle-version 8.9 --distribution-type bin
-cd ..
+bash scripts/build-apk.sh debug
 ```
 
-That creates `gradlew`, `gradlew.bat` and `gradle/wrapper/gradle-wrapper.jar`.
-
-## Firebase config
-
-Put `google-services.json` for package `app.wakemate.privatealarm` at
-`android/app/google-services.json` (see `docs/setup-firebase.md`). Without it the app
-still compiles, but FCM registration fails and remote wake-ups cannot arrive.
-
-## Build and test
+For internet use, complete [setup](setup-checklist.md). Put the **Android client**
+`google-services.json` for `app.wakemate.privatealarm` at
+`android/app/google-services.json`. Do not substitute a Firebase Admin key.
+Use the stable HTTPS API origin, **not** a URL ending in `/api`:
 
 ```bash
-cd android
-./gradlew :app:testDebugUnitTest          # JVM unit tests (validator, fallback math)
-./gradlew :app:assembleDebug              # debug APK
-./gradlew :app:connectedDebugAndroidTest  # needs a device or emulator
+export WAKEMATE_API_BASE_URL_ANDROID=https://your-app.vercel.app
+bash scripts/build-apk.sh debug
 ```
 
-Point the app at your API:
-
-```bash
-./gradlew :app:assembleDebug -Pwakemate.apiBaseUrl=https://your-app.vercel.app
-```
-
-The default is `http://10.0.2.2:3000`, which is `localhost:3000` from the Android
-emulator (useful with `npx vercel dev`). A physical phone needs the LAN address or the
-deployed HTTPS URL.
+Both variants accept this variable; `WAKEMATE_API_BASE_URL` is the fallback.
+The Gradle equivalent is `-Pwakemate.apiBaseUrl=https://your-app.vercel.app`.
+The default emulator address `http://10.0.2.2:3000` is not a phone deployment.
+The script reads **exported shell variables**, not a dotenv file.
 
 ## Release signing
 
+Use the existing release key for updates. **Only for a new app**, generate one outside the repo:
+
 ```bash
-keytool -genkeypair -v -keystore wakemate-release.jks -alias wakemate \
+keytool -genkeypair -keystore "$HOME/wakemate-release.jks" -alias wakemate \
   -keyalg RSA -keysize 4096 -validity 10000
-cp android/keystore.properties.example android/keystore.properties   # then edit
-./gradlew :app:assembleRelease -Pwakemate.apiBaseUrl=https://your-app.vercel.app
+cp -n android/keystore.properties.example android/keystore.properties
+chmod 600 android/keystore.properties
 ```
 
-`keystore.properties` and `*.jks` are gitignored. Back the keystore up: updates must
-use the same key, and losing it means every install must be uninstalled first.
-
-Record the checksum in the release notes:
+Edit the properties privately: set `storeFile` to the absolute keystore path
+(no literal `$HOME` or `~`), `keyAlias`, `storePassword` and `keyPassword`.
+Keep a secure backup of the key and credentials; never upload them to GitHub.
+Register the signing certificate fingerprint in the matching Firebase Android app.
+Then, with the HTTPS origin exported as above:
 
 ```bash
-sha256sum android/app/build/outputs/apk/release/app-release.apk
+bash scripts/build-apk.sh release
 ```
 
-## Install on the phone
+The script runs variant-specific unit tests and lint, builds the selected APK,
+verifies its signature and writes the checksum next to it. Compare the signer
+SHA-256 fingerprint with the owner's trusted record; a valid signature alone
+does not prove the signer is the correct one. Outputs:
 
-1. Transfer the APK to the iQOO phone.
-2. Allow "Install unknown apps" for the app you use to open it (Files, Chrome).
-3. Install, open, sign in with the receiver account.
-4. Work through the setup checklist, then pair and arm.
+- `android/app/build/outputs/apk/debug/app-debug.apk`
+- `android/app/build/outputs/apk/release/app-release.apk`
+
+## Install
+
+1. Check the matching `.apk.sha256` in the APK's folder. Transfer the verified APK directly to the receiver phone.
+2. Android may require permission to install from this source. Limit that permission to this install, then disable it.
+3. Debug and release use the **same package name**. Different signing keys cannot update one another. Uninstalling clears data and requires setup and pairing again; disarm and revoke first. CI debug keys can also change between runs.
+4. For the configured app, sign in as receiver, verify alarm volume, grant the setup permissions, test the local alarm, pair and arm. Keep a normal clock alarm as backup.
 
 ## What the app asks for, and why
 
@@ -96,10 +80,3 @@ sha256sum android/app/build/outputs/apk/release/app-release.apk
 
 It asks for no microphone, contacts, location, storage, accessibility or device-admin
 access.
-
-## Known gaps in this build
-
-- The Android source has not been compiled or run. See `IMPLEMENTATION_STATUS.md`.
-- The settings screen edits the window with +/- buttons rather than a time picker.
-- The history screen shows the current session from the server, not a full 30-day
-  list from Room.

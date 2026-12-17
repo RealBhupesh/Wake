@@ -1,36 +1,48 @@
 #!/usr/bin/env bash
-# Builds the Android app. Requires a JDK 17, the Android SDK and a Gradle wrapper
-# jar (see docs/install-android.md: `gradle wrapper --gradle-version 8.9`).
+# Local build only. Never deploy, publish or select a release by implicit config.
 set -euo pipefail
+cd "$(dirname "$0")/../android"
 
-cd "$(dirname "$0")/.."
+die() { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
+variant=${1:-debug}
+[[ $# -le 1 && ( "$variant" == debug || "$variant" == release ) ]] ||
+  die 'Usage: bash scripts/build-apk.sh [debug|release]'
+[[ -f gradlew && -f gradle/wrapper/gradle-wrapper.jar ]] || die 'Missing committed Gradle wrapper.'
 
-if [ ! -f android/gradlew ]; then
-  echo "android/gradlew is missing. Generate the wrapper first:" >&2
-  echo "  cd android && gradle wrapper --gradle-version 8.9" >&2
-  exit 1
+# Accept the Android-specific setting from .env.example or the shared shell setting.
+origin=${WAKEMATE_API_BASE_URL_ANDROID:-${WAKEMATE_API_BASE_URL:-}}
+args=(--no-daemon)
+if [[ -n "$origin" ]]; then
+  [[ "$origin" == https://* ]] || die 'Use an HTTPS API origin without a path.'
+  args+=("-Pwakemate.apiBaseUrl=$origin")
 fi
 
-if [ ! -f android/app/google-services.json ]; then
-  echo "WARNING: android/app/google-services.json is missing; FCM will not work." >&2
-fi
-
-API_BASE="${WAKEMATE_API_BASE_URL:-}"
-if [ -z "$API_BASE" ]; then
-  echo "WARNING: WAKEMATE_API_BASE_URL is not set; the app will point at http://10.0.2.2:3000." >&2
-fi
-
-cd android
-./gradlew --no-daemon :app:testDebugUnitTest
-./gradlew --no-daemon :app:assembleDebug
-if [ -n "$API_BASE" ]; then
-  ./gradlew --no-daemon :app:assembleRelease -Pwakemate.apiBaseUrl="$API_BASE"
-fi
-
-cd ..
-for apk in android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/release/app-release.apk; do
-  if [ -f "$apk" ]; then
-    echo "built: $apk"
-    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$apk"; else shasum -a 256 "$apk"; fi
+if [[ "$variant" == release ]]; then
+  [[ -n "$origin" && -f app/google-services.json && -f keystore.properties ]] ||
+    die 'Release needs an HTTPS API origin, app/google-services.json and private keystore.properties.'
+  args+=(:app:testReleaseUnitTest :app:lintRelease :app:assembleRelease)
+else
+  if [[ -z "$origin" || ! -f app/google-services.json ]]; then
+    echo 'Local checks only: remote wake requires Firebase Android config and an HTTPS API origin.' >&2
   fi
-done
+  args+=(:app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest)
+fi
+
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+signer=${sdk}/build-tools/34.0.0/apksigner
+if [[ ! -x "$signer" ]]; then
+  signer=$(command -v apksigner) || die 'Set ANDROID_HOME to the SDK with Build-Tools 34.0.0 or add apksigner to PATH.'
+fi
+
+bash ./gradlew "${args[@]}"
+cd "app/build/outputs/apk/$variant"
+apk=app-$variant.apk
+[[ -s "$apk" ]] || die "Expected signed output $apk was not produced."
+"$signer" verify --print-certs "$apk"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum "$apk" > "$apk.sha256"
+else
+  shasum -a 256 "$apk" > "$apk.sha256"
+fi
+echo "Built: $PWD/$apk"
+cat "$apk.sha256"

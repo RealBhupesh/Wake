@@ -1,6 +1,17 @@
 package app.wakemate.privatealarm.ui
 
 import android.app.Application
+import android.content.Intent
+import androidx.core.content.ContextCompat
+import app.wakemate.privatealarm.alarms.AlarmPlaybackService
+import app.wakemate.privatealarm.alarms.AlarmReadiness
+import app.wakemate.privatealarm.alarms.LocalFallbackScheduler
+import app.wakemate.privatealarm.data.local.AttemptEntity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.wakemate.privatealarm.app.WakeMateApplication
@@ -18,6 +29,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 
 data class UiState(
+    val configured: Boolean = true,
+    val replaceDevice: Boolean = false,
+    val history: List<AttemptEntity> = emptyList(),
+    val pendingCount: Int = 0,
     val signedIn: Boolean = false,
     val approved: Boolean = false,
     val loading: Boolean = true,
@@ -39,195 +54,195 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as WakeMateApplication).container
     private val auth = AuthRepository()
 
-    private val _state = MutableStateFlow(UiState())
+    private val app = application
+    private val repo = container.repository
+    private val _state = MutableStateFlow(UiState(configured = auth.configured, readiness = AlarmReadiness.read(application)))
     val state: StateFlow<UiState> = _state.asStateFlow()
+    private var operation: Job? = null
 
     init {
-        refreshLocal()
         viewModelScope.launch {
-            container.prefs.authority.collect { authority ->
-                _state.value = _state.value.copy(authority = authority, signedIn = auth.currentUser != null)
+            container.prefs.authority.collect { owner -> update { copy(authority = owner) } }
+        }
+        viewModelScope.launch {
+            container.prefs.authority.map { it.installationId }.distinctUntilChanged().collectLatest { device ->
+                container.database.dao().recentAttempts(device).collect { history -> update { copy(history = history) } }
             }
         }
-    }
-
-    private fun refreshLocal() {
         viewModelScope.launch {
-            val signedIn = auth.currentUser != null
-            val approved = if (signedIn) runCatching { auth.isApproved() }.getOrDefault(false) else false
-            _state.value = _state.value.copy(
-                signedIn = signedIn,
-                approved = approved,
-                authority = container.prefs.snapshot(),
-                loading = false,
-            )
-            if (signedIn && approved) {
-                syncFromServer()
-                registerForPush()
+            container.prefs.authority.map { it.installationId }.distinctUntilChanged().collectLatest { device ->
+                container.database.dao().pendingCount(device).collect { count -> update { copy(pendingCount = count) } }
             }
         }
+        update { copy(signedIn = auth.currentUser != null, loading = false) }
+        if (auth.currentUser != null) connect()
     }
 
-    fun signIn(email: String, password: String) {
-        viewModelScope.launch {
-            _state.value = _state.value.copy(busy = true, error = null)
+    private fun update(change: UiState.() -> UiState) { _state.value = _state.value.change() }
+
+    /** UI actions are serialized. An owner disable preempts even an in-flight request. */
+    private fun runAction(urgent: Boolean = false, block: suspend () -> Unit) {
+        if (urgent) operation?.cancel() else if (_state.value.busy) return
+        operation = viewModelScope.launch {
+            update { copy(busy = true, error = null, notice = null) }
             try {
-                auth.signIn(email, password)
-                refreshLocal()
-            } catch (error: Exception) {
-                _state.value = _state.value.copy(error = "Sign-in failed. Check the email and password.")
+                block()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: ApiException) {
+                if (e.reason == "UNAPPROVED" || e.status == 401) {
+                    AlarmPlaybackService.stop(app)
+                    repo.disableLocally()
+                    update { copy(approved = false, remote = null, pairCode = null) }
+                }
+                update { copy(error = e.message ?: "Request failed. Try again.") }
+            } catch (e: Exception) {
+                update { copy(error = if (signedIn) "Could not sync. Check your connection and try again."
+                    else "Could not sign in. Check your credentials and connection.") }
             } finally {
-                _state.value = _state.value.copy(busy = false)
+                if (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == true) update { copy(busy = false) }
             }
         }
     }
 
-    fun signOut() {
-        viewModelScope.launch {
-            runCatching { container.repository.setArmed(false) }
-            runCatching { auth.signOut() }
-            container.prefs.clearAuthority()
-            _state.value = UiState(signedIn = false, loading = false, authority = container.prefs.snapshot())
+    fun connect(email: String? = null, password: String? = null, replace: Boolean = false) = runAction {
+        if (email != null && password != null) auth.signIn(email, password)
+        val user = auth.currentUser ?: return@runAction
+        update { copy(signedIn = true) }
+        if (!auth.isApproved(forceRefresh = email != null)) {
+            repo.disableLocally()
+            update { copy(approved = false, error = "This account is not an approved receiver.") }
+            return@runAction
         }
+        container.prefs.bindAccount(user.uid)
+        update { copy(approved = true) }
+        val token = FirebaseMessaging.getInstance().token.await()
+        try {
+            repo.registerDevice(token, replace)
+        } catch (e: ApiException) {
+            if (e.reason != "PRECONDITION") throw e
+            repo.disableLocally()
+            update { copy(replaceDevice = true, error = "Another phone is registered. Replacing it will disable that phone.") }
+            return@runAction
+        }
+        update { copy(replaceDevice = false) }
+        if (container.prefs.snapshot().remoteBlockedLocally) repo.reconcileDisable()
+        refresh()
+        repo.reportReadiness(AlarmReadiness.read(app))
+        container.scheduleSync()
     }
 
-    fun syncFromServer() {
-        viewModelScope.launch {
-            try {
-                container.repository.refreshFromServer()
-                val state = container.api.getMyState()
-                _state.value = _state.value.copy(remote = state, authority = container.prefs.snapshot(), error = null)
-            } catch (error: ApiException) {
-                _state.value = _state.value.copy(error = error.message)
-            } catch (error: Exception) {
-                _state.value = _state.value.copy(error = "Could not reach the server.")
-            }
-        }
+    fun signIn(email: String, password: String) = connect(email, password)
+
+    fun signOut() = runAction(urgent = true) {
+        AlarmPlaybackService.stop(app)
+        val owner = container.prefs.snapshot()
+        container.prefs.clearAuthority()
+        LocalFallbackScheduler.cancel(app)
+        val removed = owner.deviceId == null || runCatching {
+            kotlinx.coroutines.withTimeout(5_000) { container.api.unregisterDevice(owner.deviceId) }
+        }.isSuccess
+        auth.signOut()
+        _state.value = UiState(loading = false, readiness = AlarmReadiness.read(app),
+            error = if (!removed) "Signed out locally. Reconnect and remove the phone to confirm server cleanup." else null)
     }
 
-    fun registerForPush() {
-        viewModelScope.launch {
-            try {
-                val token = FirebaseMessaging.getInstance().token.await()
-                container.repository.registerDevice(token)
-                reportReadiness()
-            } catch (error: Exception) {
-                _state.value = _state.value.copy(error = "Push registration failed. Check the Firebase setup.")
-            }
-        }
+    private suspend fun refresh() {
+        val snapshot = repo.refreshFromServer()
+        val owner = container.prefs.snapshot()
+        LocalFallbackScheduler.reschedule(app, owner)
+        update { copy(remote = snapshot, authority = owner,
+            pairCode = pairCode?.takeIf { snapshot.pair == null && snapshot.serverTimeMs < it.expiresAtMs }) }
     }
 
-    fun reportReadiness() {
-        viewModelScope.launch {
-            val readiness = _state.value.readiness ?: return@launch
-            runCatching { container.repository.reportReadiness(readiness) }
-        }
+    fun syncFromServer() = runAction {
+        if (container.prefs.snapshot().pendingRevocation != null) repo.reconcileDisable()
+        refresh()
     }
 
-    fun setReadiness(readiness: ReadinessPayload) {
-        _state.value = _state.value.copy(readiness = readiness)
-        reportReadiness()
+    fun onResume() {
+        val actual = AlarmReadiness.read(app)
+        update { copy(readiness = actual) }
+        if (_state.value.approved) runAction {
+            if (container.prefs.snapshot().remoteBlockedLocally) repo.reconcileDisable()
+            refresh()
+            repo.reportReadiness(actual)
+        }
     }
 
     fun setArmed(armed: Boolean) {
-        viewModelScope.launch {
-            _state.value = _state.value.copy(busy = true, error = null)
-            try {
-                container.repository.setArmed(armed)
-                _state.value = _state.value.copy(
-                    authority = container.prefs.snapshot(),
-                    notice = if (armed) "Remote wake-ups on." else "Remote wake-ups off. Any alarm has stopped.",
-                )
-            } catch (error: ApiException) {
-                _state.value = _state.value.copy(error = error.message)
-            } finally {
-                _state.value = _state.value.copy(busy = false)
+        if (!armed) AlarmPlaybackService.stop(app)
+        runAction(urgent = !armed) {
+            if (!armed) {
+                repo.disableLocally()
+                update { copy(notice = "Remote wake-ups are off on this phone.") }
+                repo.reconcileDisable()
+            } else {
+                val actual = AlarmReadiness.read(app)
+                update { copy(readiness = actual) }
+                if (!actual.ready) {
+                    update { copy(error = "Check setup before arming.") }
+                    return@runAction
+                }
+                repo.reportReadiness(actual)
+                repo.arm()
+                update { copy(notice = "Remote wake-ups on.") }
             }
+            refresh()
         }
     }
 
     fun testAlarm() {
-        viewModelScope.launch {
-            val intent = android.content.Intent(getApplication(), app.wakemate.privatealarm.alarms.AlarmPlaybackService::class.java).apply {
-                action = app.wakemate.privatealarm.alarms.AlarmPlaybackService.ACTION_START
-                putExtra(app.wakemate.privatealarm.alarms.AlarmPlaybackService.EXTRA_SESSION_ID, "local-test")
-                putExtra(app.wakemate.privatealarm.alarms.AlarmPlaybackService.EXTRA_ATTEMPT_ID, "local-test-${System.currentTimeMillis()}")
-                putExtra(app.wakemate.privatealarm.alarms.AlarmPlaybackService.EXTRA_RING_SECONDS, 5)
-                putExtra(app.wakemate.privatealarm.alarms.AlarmPlaybackService.EXTRA_SENDER, "Test alarm")
-            }
-            runCatching {
-                androidx.core.content.ContextCompat.startForegroundService(getApplication(), intent)
-            }.onFailure {
-                _state.value = _state.value.copy(error = "The test alarm could not start.")
-            }
+        val actual = AlarmReadiness.read(app)
+        update { copy(readiness = actual, error = null) }
+        if (!actual.ready) {
+            update { copy(error = "Check notifications, Do Not Disturb and alarm volume.") }
+            return
         }
+        runCatching {
+            ContextCompat.startForegroundService(app, Intent(app, AlarmPlaybackService::class.java).apply {
+                action = AlarmPlaybackService.ACTION_TEST
+                putExtra(AlarmPlaybackService.EXTRA_SESSION_ID, "test")
+                putExtra(AlarmPlaybackService.EXTRA_ATTEMPT_ID, "test-${java.util.UUID.randomUUID()}")
+            })
+        }.onFailure { update { copy(error = "The test alarm could not start.") } }
     }
 
-    /** Saving the window reports success or failure; silence was the old bug. */
-    fun updateWindow(
-        days: Set<Int>,
-        startMinute: Int,
-        endMinute: Int,
-        timezone: String,
-        requireConfirmation: Boolean,
-        localRepeatEnabled: Boolean,
-        maxRingSeconds: Int,
-    ) {
-        viewModelScope.launch {
-            _state.value = _state.value.copy(busy = true, error = null, notice = null)
-            try {
-                container.repository.updateWindow(
-                    allowedDays = days,
-                    startMinute = startMinute,
-                    endMinute = endMinute,
-                    timezone = timezone,
-                    requireConfirmation = requireConfirmation,
-                    localRepeatEnabled = localRepeatEnabled,
-                    maxRingSeconds = maxRingSeconds,
-                )
-                _state.value = _state.value.copy(authority = container.prefs.snapshot(), notice = "Window saved.")
-                reportReadiness()
-            } catch (error: ApiException) {
-                _state.value = _state.value.copy(error = error.message)
-            } catch (error: Exception) {
-                _state.value = _state.value.copy(error = "Could not save the window. Try again when you are online.")
-            } finally {
-                _state.value = _state.value.copy(busy = false)
-            }
-        }
+    fun updateWindow(days: Set<Int>, startMinute: Int, endMinute: Int, timezone: String,
+        confirmation: Boolean, repeat: Boolean, maxRingSeconds: Int) = runAction {
+        repo.updateWindow(days, startMinute, endMinute, timezone, confirmation, repeat, maxRingSeconds)
+        refresh()
+        update { copy(notice = "Window saved.") }
     }
 
-    fun createPairCode() {
-        viewModelScope.launch {
-            try {
-                val code = container.repository.createPairCode()
-                _state.value = _state.value.copy(pairCode = code, error = null)
-            } catch (error: ApiException) {
-                _state.value = _state.value.copy(error = error.message)
-            }
-        }
+    fun saveFallback(enabled: Boolean, minute: Int, days: Set<Int>) = runAction {
+        container.prefs.setFallback(enabled, minute, days)
+        val next = LocalFallbackScheduler.reschedule(app, container.prefs.snapshot())
+        update { copy(notice = if (next != null) "Backup alarm scheduled." else "Backup alarm off.") }
     }
 
-    fun resolvePair(pairId: String, approve: Boolean) {
-        viewModelScope.launch {
-            try {
-                container.repository.resolvePair(pairId, approve)
-                syncFromServer()
-            } catch (error: ApiException) {
-                _state.value = _state.value.copy(error = error.message)
-            }
-        }
+    fun createPairCode() = runAction {
+        val code = container.api.createPairCode()
+        update { copy(pairCode = code) }
+    }
+
+    fun expireCode() = update { copy(pairCode = null) }
+
+    fun resolvePair(pairId: String, approve: Boolean) = runAction {
+        container.api.resolvePair(pairId, approve)
+        expireCode()
+        refresh()
+        update { copy(notice = if (approve) "Paired. Turn on remote wake-ups from Home." else "Request rejected.") }
     }
 
     fun revokePair() {
-        viewModelScope.launch {
-            runCatching { container.repository.setArmed(false) }
-            container.repository.revokePair()
-            _state.value = _state.value.copy(authority = container.prefs.snapshot(), notice = "Pairing removed.")
+        AlarmPlaybackService.stop(app)
+        runAction(urgent = true) {
+            repo.disableLocally(revoke = true)
+            update { copy(pairCode = null, notice = "Remote access blocked on this phone. Syncing removal…") }
+            repo.reconcileDisable()
+            refresh()
+            update { copy(notice = "Pairing removed.") }
         }
-    }
-
-    fun clearMessages() {
-        _state.value = _state.value.copy(error = null, notice = null)
     }
 }

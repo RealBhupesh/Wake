@@ -41,6 +41,7 @@ async function reportReadiness(
       fullScreen: boolean;
       exactAlarm: boolean;
       dndAllowsAlarms?: boolean;
+      alarmVolumeAudible?: boolean;
     };
   },
 ): Promise<unknown> {
@@ -51,13 +52,15 @@ async function reportReadiness(
       fail('PRECONDITION', 'That device is not the active installation.');
     }
     const device = await store.get(`${PATHS.devices}/${payload.deviceId}`);
-    if (!device || asString(device.ownerUid) !== ctx.member.uid) fail('NOT_FOUND');
+    if (!device || !asBool(device.enabled) || asString(device.ownerUid) !== ctx.member.uid) fail('NOT_FOUND');
 
     const ready =
       payload.readiness.notifications &&
       payload.readiness.foregroundService &&
-      payload.readiness.fullScreen &&
-      payload.readiness.exactAlarm;
+      // Full-screen alerts are optional: the notification has a local Stop
+      // action. Exact alarms are for the separately armed fallback only.
+      payload.readiness.dndAllowsAlarms !== false &&
+      payload.readiness.alarmVolumeAudible !== false;
 
     const readiness: DocData = { ...payload.readiness, ready };
     store.set(`${PATHS.devices}/${payload.deviceId}`, {
@@ -82,8 +85,12 @@ async function reportReadiness(
 
 async function triggerAlarm(
   ctx: HandlerContext,
-  payload: { pairId: string; idempotencyKey: string; requestedRingSeconds?: number },
+  payload: { pairId: string; idempotencyKey: string; requestedRingSeconds?: number; intentExpiresAtMs?: number },
 ): Promise<unknown> {
+  if (payload.intentExpiresAtMs !== undefined &&
+      (ctx.nowMs >= payload.intentExpiresAtMs || payload.intentExpiresAtMs > ctx.nowMs + LIMITS.commandValidityMs)) {
+    fail('PRECONDITION', 'This wake-up request expired. Refresh before trying again.');
+  }
   const result = await withTransaction(ctx.db, (store) =>
     commitTrigger(store, {
       controllerUid: ctx.member.uid,
@@ -103,7 +110,7 @@ async function triggerAlarm(
     );
     dispatch = { status: outcome.status, messageId: outcome.messageId, reason: outcome.reason, errorCode: outcome.errorCode };
   } catch {
-    dispatch = { status: 'SEND_FAILED', reason: 'dispatch_error' };
+    dispatch = { status: 'UNKNOWN', reason: 'dispatch_error' };
   }
 
   return { ...result, dispatch };

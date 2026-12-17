@@ -6,6 +6,7 @@ import app.wakemate.privatealarm.data.local.WakeMateDatabase
 import app.wakemate.privatealarm.data.prefs.ReceiverPrefs
 import app.wakemate.privatealarm.network.WakeApi
 import okhttp3.OkHttpClient
+import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
 /**
@@ -22,10 +23,21 @@ class AppContainer(context: Context) {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
+        .retryOnConnectionFailure(false)
+        .followRedirects(false)
         .build()
 
     val api: WakeApi = WakeApi(httpClient, BuildConfigFields.apiBaseUrl)
 
-    val repository: ReceiverRepository = ReceiverRepository(prefs, database, api)
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+
+    val repository: ReceiverRepository = ReceiverRepository(prefs, database, api, ::scheduleSync)
+
+    fun scheduleSync() {
+        runCatching { app.wakemate.privatealarm.work.AckWorker.enqueue(appContext) }
+        // The fast path must not wait for WorkManager's dispatch cadence.
+        scope.launch { runCatching { repository.flushAcks() } }
+    }
+
+    private val appContext = context.applicationContext
 }

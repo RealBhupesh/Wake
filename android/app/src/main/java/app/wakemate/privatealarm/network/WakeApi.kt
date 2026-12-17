@@ -3,6 +3,8 @@ package app.wakemate.privatealarm.network
 import app.wakemate.privatealarm.app.BuildConfigFields
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -28,7 +30,7 @@ class WakeApi(private val client: OkHttpClient, baseUrl: String) {
             ?: throw ApiException("UNAUTHENTICATED", "No token.", 401)
     }
 
-    private suspend inline fun <reified T> post(action: String, body: String): T {
+    private suspend inline fun <reified T> post(action: String, body: String): T = withContext(Dispatchers.IO) {
         val token = idToken()
         val request = Request.Builder()
             .url("$base/api/$action")
@@ -46,14 +48,14 @@ class WakeApi(private val client: OkHttpClient, baseUrl: String) {
                 throw ApiException(error?.reason ?: "INTERNAL", error?.message ?: "Request failed.", response.code)
             }
             val envelope = apiJson.decodeFromString<ApiEnvelope<T>>(text)
-            return envelope.result ?: throw ApiException("INTERNAL", "Empty response.", response.code)
+            envelope.result ?: throw ApiException("INTERNAL", "Empty response.", response.code)
         }
     }
 
     suspend fun registerDevice(request: RegisterDeviceRequest): RegisterDeviceResult =
         post("registerDevice", apiJson.encodeToString(RegisterDeviceRequest.serializer(), request))
 
-    suspend fun reportReadiness(request: ReportReadinessRequest): PolicyState =
+    suspend fun reportReadiness(request: ReportReadinessRequest): ReadinessResult =
         post("reportReadiness", apiJson.encodeToString(ReportReadinessRequest.serializer(), request))
 
     suspend fun setPolicy(request: SetPolicyRequest): PolicyState =
@@ -78,7 +80,7 @@ class WakeApi(private val client: OkHttpClient, baseUrl: String) {
     suspend fun ack(request: AckRequest): AckResult =
         post("ackEvent", apiJson.encodeToString(AckRequest.serializer(), request))
 
-    suspend fun unregisterDevice(deviceId: String): Map<String, String> =
+    suspend fun unregisterDevice(deviceId: String): UnregisterResult =
         post("unregisterDevice", "{\"deviceId\":\"$deviceId\"}")
 
     fun appVersion(): String = BuildConfigFields.appVersion

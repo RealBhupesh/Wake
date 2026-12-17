@@ -57,6 +57,7 @@ export const reportReadinessSchema = z
         fullScreen: z.boolean(),
         exactAlarm: z.boolean(),
         dndAllowsAlarms: z.boolean().optional(),
+        alarmVolumeAudible: z.boolean().optional(),
       })
       .strict(),
   })
@@ -67,6 +68,8 @@ export const triggerAlarmSchema = z
     pairId: uuid,
     idempotencyKey: z.string().min(8).max(128),
     requestedRingSeconds: z.number().int().min(5).max(90).optional(),
+    // Reject a delayed browser request before it mints a fresh FCM command.
+    intentExpiresAtMs: z.number().int().positive().safe().optional(),
   })
   .strict();
 
@@ -91,7 +94,7 @@ export function parsePayload<T>(schema: z.ZodType<T>, payload: unknown): T {
   const parsed = schema.safeParse(payload ?? {});
   if (!parsed.success) {
     fail('INVALID_ARGUMENT', 'Request payload failed validation', {
-      issues: parsed.error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`),
+      issues: parsed.error.issues.slice(0, 8).map((issue) => issue.path.join('.') || '(root)'),
     });
   }
   return parsed.data;

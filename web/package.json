@@ -9,6 +9,7 @@
     "preview": "vite preview --port 4173",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
+    "check:mobile": "node scripts/check-mobile.mjs",
     "render:check": "vite build && vite preview --port 4173 --strictPort & sleep 4; node scripts/render-check.mjs"
   },
   "dependencies": {

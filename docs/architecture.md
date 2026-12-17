@@ -56,8 +56,8 @@ inline after the trigger transaction and by `POST /api/maintenance/reconcile`
 
 ## Hosting choice
 
-Vercel serves both the static PWA and the API on one origin, so production has no
-CORS surface and one deploy. Firebase Hosting remains a supported alternative for
+Vercel serves both the static PWA and API on one origin. The API still checks
+browser origins; explicitly allow custom domains even for same-origin requests. Firebase Hosting remains a supported alternative for
 the static files only (`firebase deploy --only hosting` with a `hosting` block in
 `firebase.json`); if you use it, add the Hosting domain to
 `WAKEMATE_ALLOWED_ORIGINS` so the API accepts its requests.

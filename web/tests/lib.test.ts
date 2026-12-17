@@ -30,6 +30,13 @@ describe('status copy', () => {
     expect(describeSession({ sessionStatus: 'OPEN', dispatchStatus: 'EXPIRED', nowMs: NOW }).label).toBe('No confirmation');
   });
 
+  it('distinguishes delivery expiry from a bounded playback report', () => {
+    const request = { sessionStatus: 'OPEN', dispatchStatus: 'FCM_ACCEPTED', nowMs: NOW, expiresAtMs: NOW - 1 };
+    expect(describeSession(request).label).toBe('No confirmation');
+    expect(describeSession({ ...request, deviceStatus: 'RINGING', ringEndsAtMs: NOW + 1 }).label).toBe('Alarm started ringing');
+    expect(describeSession({ ...request, deviceStatus: 'RINGING', ringEndsAtMs: NOW }).label).toBe('Last reported ringing');
+  });
+
   it('starts neutral with no session', () => {
     expect(describeSession({ nowMs: NOW }).label).toBe('No wake-up yet');
   });
@@ -48,6 +55,13 @@ describe('retry eligibility', () => {
 
   it('allows a retry once the cooldown passed and attempts remain', () => {
     expect(retryEligibility({ nowMs: NOW, sessionStatus: 'OPEN', nextRetryAtMs: NOW - 1, attemptCount: 2, maxAttempts: 5 }).canRetry).toBe(true);
+  });
+
+  it('allows a new window after confirmation but never bypasses daily limits or quiet hours', () => {
+    const request = { nowMs: NOW, sessionStatus: 'AWAKE_CONFIRMED', sessionExpiresAtMs: NOW - 1 };
+    expect(retryEligibility(request).canRetry).toBe(true);
+    expect(retryEligibility({ ...request, attemptsLeftToday: 0 }).canRetry).toBe(false);
+    expect(retryEligibility({ ...request, withinWindow: false }).canRetry).toBe(false);
   });
 
   it('blocks when disarmed, unready or out of attempts', () => {

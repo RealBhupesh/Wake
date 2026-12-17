@@ -18,22 +18,18 @@ interface WakeMateDao {
     @Query("SELECT * FROM attempts WHERE state IN ('RESERVED','RINGING') ORDER BY requestedAtMs DESC LIMIT 1")
     suspend fun activeAttempt(): AttemptEntity?
 
-    /** Any *other* attempt still holding the single playback slot. */
-    @Query(
-        "SELECT * FROM attempts WHERE state IN ('RESERVED','RINGING') AND attemptId != :attemptId " +
-            "ORDER BY requestedAtMs DESC LIMIT 1",
-    )
-    suspend fun otherActiveAttempt(attemptId: String): AttemptEntity?
+    @Query("SELECT * FROM attempts WHERE sessionId = :sessionId")
+    suspend fun sessionAttempts(sessionId: String): List<AttemptEntity>
+
+    @Query("SELECT COUNT(*) FROM attempts WHERE requestedAtMs >= :since AND deviceId = :deviceId")
+    suspend fun dayCount(deviceId: String, since: Long): Int
+
+    @Query("DELETE FROM attempts WHERE createdAtMs < :beforeMs AND state NOT IN ('RESERVED','RINGING')")
+    suspend fun pruneHistory(beforeMs: Long)
 
     @Query(
-        "UPDATE attempts SET state = 'INTERRUPTED', endedAtMs = :nowMs, terminalReason = :reason " +
-            "WHERE state IN ('RESERVED','RINGING')",
-    )
-    suspend fun interruptActiveAttempts(nowMs: Long, reason: String): Int
-
-    @Query(
-        "UPDATE attempts SET state = :state, startedAtMs = :startedAtMs, endedAtMs = :endedAtMs, " +
-            "terminalReason = :terminalReason WHERE attemptId = :attemptId",
+        "UPDATE attempts SET state = :state, startedAtMs = COALESCE(:startedAtMs, startedAtMs), endedAtMs = :endedAtMs, " +
+            "terminalReason = :terminalReason WHERE attemptId = :attemptId AND state IN ('RESERVED','RINGING')",
     )
     suspend fun updateAttemptState(
         attemptId: String,
@@ -41,15 +37,18 @@ interface WakeMateDao {
         startedAtMs: Long?,
         endedAtMs: Long?,
         terminalReason: String?,
-    )
+    ): Int
 
-    @Query("SELECT * FROM attempts ORDER BY requestedAtMs DESC LIMIT :limit")
-    suspend fun recentAttempts(limit: Int): List<AttemptEntity>
+    @Query("SELECT * FROM attempts WHERE deviceId = :deviceId ORDER BY requestedAtMs DESC LIMIT 30")
+    fun recentAttempts(deviceId: String): kotlinx.coroutines.flow.Flow<List<AttemptEntity>>
+
+    @Query("SELECT COUNT(*) FROM ack_events WHERE submittedAtMs IS NULL AND deviceId = :deviceId")
+    fun pendingCount(deviceId: String): kotlinx.coroutines.flow.Flow<Int>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAck(event: AckEventEntity): Long
 
-    @Query("SELECT * FROM ack_events WHERE submittedAtMs IS NULL ORDER BY createdAtMs ASC LIMIT 50")
+    @Query("SELECT * FROM ack_events WHERE submittedAtMs IS NULL ORDER BY rowid ASC LIMIT 50")
     suspend fun pendingAcks(): List<AckEventEntity>
 
     @Query("UPDATE ack_events SET submittedAtMs = :submittedAtMs WHERE eventId = :eventId")

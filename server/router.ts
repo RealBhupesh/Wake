@@ -8,6 +8,8 @@ export interface RequestLike {
   action: string;
   origin?: string;
   authorization?: string;
+  contentType?: string;
+  contentLength?: string;
   body: unknown;
 }
 
@@ -25,7 +27,8 @@ export interface RouterDeps {
   allowedOrigins: string[];
 }
 
-const ALWAYS_ALLOWED_ORIGINS = ['http://localhost:5173', 'http://localhost:3000', 'http://127.0.0.1:5173'];
+// Largest legal payload is a registration including a 4,096-character token.
+const MAX_BODY_BYTES = 16 * 1024;
 
 export function corsHeaders(origin: string | undefined, allowedOrigins: string[]): Record<string, string> | null {
   const base: Record<string, string> = {
@@ -35,16 +38,35 @@ export function corsHeaders(origin: string | undefined, allowedOrigins: string[]
     'Access-Control-Max-Age': '600',
     'Cache-Control': 'no-store',
   };
-  if (!origin) return base;
-  const allowed = new Set([...ALWAYS_ALLOWED_ORIGINS, ...allowedOrigins]);
-  if (!allowed.has(origin)) return null;
+  if (origin === undefined) return base; // Native Android client.
+  if (!allowedOrigins.includes(origin)) return null;
   return { ...base, 'Access-Control-Allow-Origin': origin };
 }
 
 function bearer(authorization: string | undefined): string | null {
-  if (!authorization) return null;
-  const match = /^Bearer (.+)$/i.exec(authorization.trim());
+  if (!authorization || authorization.length > 8192) return null;
+  const match = /^Bearer (\S+)$/i.exec(authorization.trim());
   return match ? match[1] : null;
+}
+
+async function verifyIdentity(deps: RouterDeps, token: string): Promise<AuthClaims> {
+  try {
+    return await deps.verifyToken(token);
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : null;
+    switch (code) {
+      case 'auth/argument-error':
+      case 'auth/invalid-id-token':
+      case 'auth/id-token-expired':
+      case 'auth/id-token-revoked':
+      case 'auth/user-not-found':
+      case 'auth/user-disabled':
+        fail('UNAUTHENTICATED');
+      default:
+        // Infrastructure failures are not a reason to discard valid sessions.
+        fail('TEMPORARILY_UNAVAILABLE');
+    }
+  }
 }
 
 /**
@@ -74,9 +96,16 @@ export async function handleRequest(deps: RouterDeps, request: RequestLike): Pro
 
   try {
     if (!Object.prototype.hasOwnProperty.call(ACTIONS, request.action)) fail('NOT_FOUND', 'Unknown action.');
+    if (request.contentType !== undefined && request.contentType.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      fail('INVALID_ARGUMENT', 'Send a JSON object.');
+    }
+    if (request.contentLength !== undefined && (!/^\d+$/.test(request.contentLength) ||
+        Number(request.contentLength) > MAX_BODY_BYTES)) fail('INVALID_ARGUMENT');
+    if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) fail('INVALID_ARGUMENT');
+    if (Buffer.byteLength(JSON.stringify(request.body)) > MAX_BODY_BYTES) fail('INVALID_ARGUMENT');
     const token = bearer(request.authorization);
     if (!token) fail('UNAUTHENTICATED');
-    const claims = await deps.verifyToken(token);
+    const claims = await verifyIdentity(deps, token);
     const member = await requireMember(deps.db, claims, ['receiver', 'controller']);
     const ctx: HandlerContext = { db: deps.db, member, nowMs: deps.now(), secret: deps.secret };
     const result = await runAction(request.action, ctx, request.body);

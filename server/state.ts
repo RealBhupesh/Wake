@@ -1,8 +1,9 @@
 import type { Firestore } from 'firebase-admin/firestore';
 import { Member } from './auth';
 import { LIMITS, PATHS } from './config';
-import { policyFromReceiver, sessionSnapshot } from './sessions';
-import { DocData, asBool, asNumber, asString } from './store';
+import { policyFromReceiver } from './sessions';
+import { localDayKey } from './time';
+import { firestoreTxStore, TxStore, DocData, asBool, asNumber, asString } from './store';
 
 export interface DeviceView {
   deviceId: string;
@@ -34,6 +35,7 @@ export interface SessionViewState {
   confirmedAtMs: number | null;
   terminalReason: string | null;
   activeAttempt: DocData | null;
+  updatedAtMs: number;
 }
 
 export interface MyState {
@@ -54,7 +56,8 @@ export interface MyState {
     localRepeatEnabled: boolean;
     maxRingSeconds: number;
     pendingPairId: string | null;
-    device: DeviceView | null;
+    device: Pick<DeviceView, 'ready' | 'enabled' | 'lastContactAtMs' | 'fcmTokenValid'> & Partial<DeviceView> | null;
+    remainingAttemptsToday: number;
   } | null;
   session: SessionViewState | null;
   limits: {
@@ -94,47 +97,59 @@ function pairView(pair: DocData | null): PairViewState | null {
   };
 }
 
-/** Authoritative, sanitized snapshot for one signed-in member. No tokens, no internal ids. */
+// Use one point-in-time read. Revocation cannot splice the new owner's
+// policy or session into an earlier pair's response between document reads.
 export async function getMyState(db: Firestore, member: Member, nowMs: number): Promise<MyState> {
-  const memberDoc = (await db.doc(`${PATHS.members}/${member.uid}`).get()).data() as DocData | undefined;
-  const pointerPairId = asString(memberDoc?.activePairId);
+  return db.runTransaction(
+    tx => readState(firestoreTxStore(db, tx), member, nowMs),
+    { readOnly: true },
+  );
+}
 
-  let receiverUid = member.role === 'receiver' ? member.uid : '';
-  let pairDoc: DocData | null = null;
-
-  if (member.role === 'receiver') {
-    const receiverDoc = (await db.doc(`${PATHS.receivers}/${member.uid}`).get()).data() as DocData | undefined;
-    const activePairId = asString(receiverDoc?.activePairId) || asString(receiverDoc?.pendingPairId);
-    if (activePairId) {
-      pairDoc = (await db.doc(`${PATHS.pairs}/${activePairId}`).get()).data() as DocData ?? null;
-    }
-  } else if (pointerPairId) {
-    pairDoc = (await db.doc(`${PATHS.pairs}/${pointerPairId}`).get()).data() as DocData ?? null;
-    receiverUid = asString(pairDoc?.receiverUid);
+export async function readState(store: TxStore, member: Member, nowMs: number): Promise<MyState> {
+  const isOwner = member.role === 'receiver';
+  const ownDoc = await store.get(`${isOwner ? PATHS.receivers : PATHS.members}/${member.uid}`);
+  const pairId = asString(ownDoc?.activePairId) || (isOwner ? asString(ownDoc?.pendingPairId) : '');
+  let pairDoc = pairId ? await store.get(`${PATHS.pairs}/${pairId}`) : null;
+  const receiverUid = isOwner ? member.uid : asString(pairDoc?.receiverUid);
+  let receiverDoc = isOwner ? ownDoc : null;
+  if (isOwner) {
+    if (pairDoc?.receiverUid !== member.uid) pairDoc = null;
+  } else if (receiverUid && pairDoc?.controllerUid === member.uid && pairDoc.pairId === pairId &&
+             ownDoc?.enabled === true && ownDoc.role === 'controller') {
+    const owner = await store.get(`${PATHS.receivers}/${receiverUid}`);
+    const account = await store.get(`${PATHS.members}/${receiverUid}`);
+    if (account?.enabled !== true || account.role !== 'receiver') pairDoc = null;
+    else if (pairDoc.status === 'ACTIVE' && owner?.activePairId === pairId) receiverDoc = owner;
+    else if (pairDoc.status !== 'PENDING' || owner?.pendingPairId !== pairId) pairDoc = null;
+    // Pending controller sees the invitation only, never the phone or policy.
+  } else {
+    pairDoc = null;
   }
 
-  const receiverDoc = receiverUid
-    ? ((await db.doc(`${PATHS.receivers}/${receiverUid}`).get()).data() as DocData | undefined)
-    : undefined;
-
-  let device: DeviceView | null = null;
+  let device: NonNullable<MyState['receiver']>['device'] = null;
   const deviceId = asString(receiverDoc?.activeDeviceId);
   if (deviceId) {
-    device = deviceView((await db.doc(`${PATHS.devices}/${deviceId}`).get()).data() as DocData ?? null);
+    const record = await store.get(`${PATHS.devices}/${deviceId}`);
+    const full = record?.ownerUid === receiverUid ? deviceView(record) : null;
+    if (full) device = isOwner ? full : {
+      enabled: full.enabled, ready: full.ready, lastContactAtMs: full.lastContactAtMs, fcmTokenValid: full.fcmTokenValid,
+    };
   }
 
   let session: SessionViewState | null = null;
   const sessionId = asString(receiverDoc?.activeSessionId);
   if (sessionId) {
-    const sessionDoc = (await db.doc(`${PATHS.sessions}/${sessionId}`).get()).data() as DocData | undefined;
-    if (sessionDoc) {
+    const sessionDoc = await store.get(`${PATHS.sessions}/${sessionId}`);
+    if (sessionDoc?.receiverUid === receiverUid && sessionDoc.pairId === pairId &&
+        sessionDoc.controllerUid === pairDoc?.controllerUid && pairDoc?.status === 'ACTIVE') {
       const attemptId = asString(sessionDoc.activeAttemptId);
       const attemptDoc = attemptId
-        ? ((await db.doc(`${PATHS.sessions}/${sessionId}/${PATHS.attempts}/${attemptId}`).get()).data() as DocData | undefined)
-        : undefined;
-      const snapshot = sessionSnapshot(sessionDoc, attemptDoc ?? null);
+        ? await store.get(`${PATHS.sessions}/${sessionId}/${PATHS.attempts}/${attemptId}`)
+        : null;
       session = {
         sessionId,
+        updatedAtMs: Math.max(asNumber(sessionDoc.updatedAtMs), asNumber(attemptDoc?.updatedAtMs)),
         status: asString(sessionDoc.status, 'OPEN'),
         attemptCount: asNumber(sessionDoc.attemptCount),
         maxAttempts: LIMITS.maxAttemptsPerSession,
@@ -150,18 +165,20 @@ export async function getMyState(db: Firestore, member: Member, nowMs: number): 
               deviceStatus: asString(attemptDoc.deviceStatus, 'NO_ACK'),
               requestedAtMs: asNumber(attemptDoc.requestedAtMs),
               expiresAtMs: asNumber(attemptDoc.expiresAtMs),
+              ringSeconds: asNumber(attemptDoc.ringSeconds, LIMITS.maxRingSeconds),
               startedAtMs: typeof attemptDoc.startedAtMs === 'number' ? attemptDoc.startedAtMs : null,
               endedAtMs: typeof attemptDoc.endedAtMs === 'number' ? attemptDoc.endedAtMs : null,
               terminalReason: typeof attemptDoc.terminalReason === 'string' ? attemptDoc.terminalReason : null,
             }
           : null,
       };
-      void snapshot;
     }
   }
 
   const policy = receiverDoc ? policyFromReceiver(receiverDoc) : null;
 
+  const daily = policy ? await store.get(`${PATHS.counters}/${receiverUid}`) : null;
+  const used = policy && daily?.dayKey === localDayKey(nowMs, policy.timezone) ? asNumber(daily.count) : 0;
   return {
     serverTimeMs: nowMs,
     role: member.role,
@@ -182,6 +199,7 @@ export async function getMyState(db: Firestore, member: Member, nowMs: number): 
           maxRingSeconds: policy.maxRingSeconds,
           pendingPairId: asString(receiverDoc.pendingPairId) || null,
           device,
+          remainingAttemptsToday: Math.max(0, LIMITS.dailyAttemptCap - used),
         }
       : null,
     session,

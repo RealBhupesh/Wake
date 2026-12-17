@@ -13,7 +13,7 @@ import {
 } from './policy';
 import { DeviceStatus, SessionStatus } from './stateMachine';
 import { DocData, TxStore, asBool, asNullableNumber, asNumber, asNumberArray, asString } from './store';
-import { localDayKey } from './time';
+import { localDayKey, windowEndInstant } from './time';
 
 export interface TriggerRequest {
   controllerUid: string;
@@ -123,6 +123,7 @@ export function sessionViewFromAttempt(session: DocData, attempt: DocData | null
         deviceStatus: attempt.deviceStatus,
         requestedAtMs: attempt.requestedAtMs,
         expiresAtMs: attempt.expiresAtMs,
+        ringSeconds: attempt.ringSeconds,
         startedAtMs: attempt.startedAtMs ?? null,
         endedAtMs: attempt.endedAtMs ?? null,
         terminalReason: attempt.terminalReason ?? null,
@@ -145,10 +146,34 @@ export async function commitTrigger(
   const operation = `triggerAlarm:${request.pairId}`;
   const keyPath = requestKeyPath(request.controllerUid, 'triggerAlarm', request.idempotencyKey);
   const existingKey = await store.get(keyPath);
-  if (existingKey && asNumber(existingKey.expiresAtMs) > nowMs) {
-    if (asString(existingKey.operation) !== operation) {
-      fail('CONFLICT', 'That idempotency key is already bound to a different request.');
-    }
+  if (existingKey && (
+    asString(existingKey.operation) !== operation ||
+    asNullableNumber(existingKey.requestedRingSeconds) !== (request.requestedRingSeconds ?? null) ||
+    asNumber(existingKey.expiresAtMs) <= nowMs
+  )) {
+    fail('CONFLICT', 'That idempotency key is expired or bound to another request.');
+  }
+  const pairDoc = await store.get(`${PATHS.pairs}/${request.pairId}`);
+  if (!pairDoc || asString(pairDoc.controllerUid) !== request.controllerUid) {
+    fail('PAIR_REVOKED');
+  }
+  const pair: PairSnapshot = {
+    status: asString(pairDoc.status, 'REVOKED') as PairSnapshot['status'],
+    pairEpoch: asNumber(pairDoc.pairEpoch, 0),
+    receiverUid: asString(pairDoc.receiverUid),
+    controllerUid: asString(pairDoc.controllerUid),
+  };
+
+  const receiverDoc = pair.receiverUid ? await store.get(`${PATHS.receivers}/${pair.receiverUid}`) : null;
+  const owner = pair.receiverUid ? await store.get(`${PATHS.members}/${pair.receiverUid}`) : null;
+  const sender = await store.get(`${PATHS.members}/${request.controllerUid}`);
+  if (pair.status === 'PENDING') fail('PAIR_PENDING');
+  if (!receiverDoc || owner?.role !== 'receiver' || owner.enabled !== true ||
+      pair.status !== 'ACTIVE' || receiverDoc.activePairId !== request.pairId ||
+      sender?.activePairId !== request.pairId || sender.enabled !== true || sender.role !== 'controller') {
+    fail('PAIR_REVOKED');
+  }
+  if (existingKey) {
     const sessionId = asString(existingKey.sessionId);
     const attemptId = asString(existingKey.attemptId);
     const session = await store.get(`${PATHS.sessions}/${sessionId}`);
@@ -167,27 +192,18 @@ export async function commitTrigger(
     };
   }
 
-  const pairDoc = await store.get(`${PATHS.pairs}/${request.pairId}`);
-  if (!pairDoc || asString(pairDoc.controllerUid) !== request.controllerUid) {
-    fail('PAIR_REVOKED');
-  }
-  const pair: PairSnapshot = {
-    status: asString(pairDoc.status, 'REVOKED') as PairSnapshot['status'],
-    pairEpoch: asNumber(pairDoc.pairEpoch, 0),
-    receiverUid: asString(pairDoc.receiverUid),
-    controllerUid: asString(pairDoc.controllerUid),
-  };
-
-  const receiverDoc = pair.receiverUid ? await store.get(`${PATHS.receivers}/${pair.receiverUid}`) : null;
-  if (!receiverDoc) fail('PAIR_REVOKED');
-
   const deviceId = asString(receiverDoc.activeDeviceId);
   const deviceDoc = deviceId ? await store.get(`${PATHS.devices}/${deviceId}`) : null;
+  if (deviceDoc?.ownerUid !== pair.receiverUid) fail('DEVICE_NOT_READY');
   const policy = policyFromReceiver(receiverDoc);
   const device = deviceSnapshot(deviceDoc);
+  if (!asString(deviceDoc.fcmToken)) fail('DEVICE_NOT_READY');
 
   const activeSessionId = asString(receiverDoc.activeSessionId);
   const sessionDoc = activeSessionId ? await store.get(`${PATHS.sessions}/${activeSessionId}`) : null;
+  if (sessionDoc && (sessionDoc.pairId !== request.pairId || sessionDoc.pairEpoch !== pair.pairEpoch ||
+      sessionDoc.deviceId !== deviceId || sessionDoc.controllerUid !== request.controllerUid ||
+      sessionDoc.receiverUid !== pair.receiverUid)) fail('POLICY_CHANGED');
   const activeAttemptId = sessionDoc ? asString(sessionDoc.activeAttemptId) : '';
   const attemptDoc = sessionDoc && activeAttemptId
     ? await store.get(`${PATHS.sessions}/${activeSessionId}/${PATHS.attempts}/${activeAttemptId}`)
@@ -235,6 +251,7 @@ export async function commitTrigger(
     status: 'OPEN' satisfies SessionStatus,
     createdAtMs: decision.mode === 'new-session' ? nowMs : asNumber(sessionDoc?.createdAtMs, nowMs),
     expiresAtMs: decision.sessionExpiresAtMs,
+    windowEndAtMs: windowEndInstant(nowMs, policy),
     attemptCount: sequence,
     activeAttemptId: attemptId,
     nextRetryAtMs,
@@ -311,6 +328,7 @@ export async function commitTrigger(
   store.set(keyPath, {
     actor: request.controllerUid,
     operation,
+    requestedRingSeconds: request.requestedRingSeconds ?? null,
     sessionId,
     attemptId,
     createdAtMs: nowMs,

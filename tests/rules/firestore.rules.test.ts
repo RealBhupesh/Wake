@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RulesTestEnvironment, assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing';
 import { collection, doc, getDoc, getDocs, query, setDoc, where } from 'firebase/firestore';
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, it } from 'vitest';
 
 const RECEIVER = '11111111-1111-4111-8111-111111111111';
 const CONTROLLER = '22222222-2222-4222-8222-222222222222';
@@ -60,10 +60,15 @@ describe('Firestore rules', () => {
         ownerUid: RECEIVER,
         fcmToken: 'server-only-token',
       });
-      await setDoc(doc(db, 'receivers', RECEIVER), { armed: true, activeDeviceId: DEVICE_ID });
-      await setDoc(doc(db, 'pairs', PAIR_ID), { pairId: PAIR_ID, receiverUid: RECEIVER, controllerUid: CONTROLLER });
+      await setDoc(doc(db, 'receivers', RECEIVER), { armed: true, activeDeviceId: DEVICE_ID, activePairId: PAIR_ID });
+      await setDoc(doc(db, 'pairs', PAIR_ID), { pairId: PAIR_ID, status: 'ACTIVE', receiverUid: RECEIVER, controllerUid: CONTROLLER });
+      await setDoc(doc(db, 'pairs', REVOKED_PAIR_ID), {
+        pairId: REVOKED_PAIR_ID, status: 'REVOKED', receiverUid: RECEIVER, controllerUid: CONTROLLER,
+      });
       await setDoc(doc(db, 'sessions', SESSION_ID), { sessionId: SESSION_ID, receiverUid: RECEIVER });
       await setDoc(doc(db, 'members', RECEIVER), { role: 'receiver', enabled: true, displayName: 'Bhupesh' });
+      await setDoc(doc(db, 'members', CONTROLLER), { role: 'controller', enabled: true, activePairId: PAIR_ID });
+      await setDoc(doc(db, 'members', STRANGER), { role: 'controller', enabled: true });
     });
   });
 
@@ -74,7 +79,7 @@ describe('Firestore rules', () => {
   const asReceiver = () => env.authenticatedContext(RECEIVER, { approved: true, role: 'receiver' }).firestore();
   const asController = () => env.authenticatedContext(CONTROLLER, { approved: true, role: 'controller' }).firestore();
   const asStranger = () => env.authenticatedContext(STRANGER, { approved: true, role: 'controller' }).firestore();
-  const asUnapproved = () => env.authenticatedContext(STRANGER, { approved: false }).firestore();
+  const asUnapproved = () => env.authenticatedContext(CONTROLLER, { approved: false, role: 'controller' }).firestore();
 
   it('lets each participant read their pair and session views', async () => {
     await assertSucceeds(getDoc(doc(asReceiver(), 'pairViews', PAIR_ID)));
@@ -93,22 +98,25 @@ describe('Firestore rules', () => {
     await assertFails(
       getDocs(query(collection(asStranger(), 'sessionViews'), where('receiverUid', '==', RECEIVER))),
     );
-    // ... and a query that matches nothing simply returns nothing.
-    const empty = await assertSucceeds(
+    await assertFails(
       getDocs(query(collection(asStranger(), 'pairViews'), where('controllerUid', '==', STRANGER))),
     );
-    expect(empty.size).toBe(0);
   });
 
-  it('denies an unapproved account even with a valid token', async () => {
+  it('requires approval and a matching role even for the correct UID', async () => {
     await assertFails(getDoc(doc(asUnapproved(), 'pairViews', PAIR_ID)));
+    await assertFails(getDoc(doc(asUnapproved(), 'members', CONTROLLER)));
+    const wrongRole = env.authenticatedContext(CONTROLLER, { approved: true, role: 'receiver' }).firestore();
+    await assertFails(getDoc(doc(wrongRole, 'sessionViews', SESSION_ID)));
+    await assertFails(getDoc(doc(env.unauthenticatedContext().firestore(), 'pairViews', PAIR_ID)));
   });
 
-  it('requires list queries to be constrained to the caller', async () => {
+  it('requires a single document ID even for the correct participant', async () => {
     await assertFails(getDocs(collection(asController(), 'pairViews')));
-    await assertSucceeds(
+    await assertFails(
       getDocs(query(collection(asController(), 'pairViews'), where('controllerUid', '==', CONTROLLER))),
     );
+    await assertFails(getDocs(query(collection(asReceiver(), 'sessionViews'), where('receiverUid', '==', RECEIVER))));
   });
 
   it('keeps device tokens and canonical state server-only', async () => {
@@ -137,9 +145,45 @@ describe('Firestore rules', () => {
     await assertFails(getDoc(doc(asController(), 'members', RECEIVER)));
   });
 
-  it('still exposes the revoked view to the participants and nothing more', async () => {
-    await assertSucceeds(getDoc(doc(asController(), 'pairViews', REVOKED_PAIR_ID)));
+  it('denies revoked pair views, even when the participant IDs are unchanged', async () => {
+    await assertFails(getDoc(doc(asController(), 'pairViews', REVOKED_PAIR_ID)));
     await assertFails(getDoc(doc(asController(), 'receivers', RECEIVER)));
     await assertFails(setDoc(doc(asController(), 'pairViews', REVOKED_PAIR_ID), { status: 'ACTIVE' }));
+  });
+
+  it('permits a pending pair read but no session until the receiver approves', async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, 'receivers', RECEIVER), { activePairId: null, pendingPairId: PAIR_ID });
+      await setDoc(doc(db, 'pairs', PAIR_ID), { status: 'PENDING' }, { merge: true });
+      await setDoc(doc(db, 'pairViews', PAIR_ID), { status: 'PENDING' }, { merge: true });
+    });
+    for (const build of [asController, asReceiver]) {
+      const db = build();
+      await assertSucceeds(getDoc(doc(db, 'pairViews', PAIR_ID)));
+      await assertFails(getDoc(doc(db, 'sessionViews', SESSION_ID)));
+    }
+  });
+
+  it.each([CONTROLLER, RECEIVER])('honors a membership disable without a token refresh (%s)', async (uid) => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'members', uid), { enabled: false }, { merge: true });
+    });
+    const disabled = uid === RECEIVER ? asReceiver() : asController();
+    await assertFails(getDoc(doc(disabled, 'members', uid)));
+    await assertFails(getDoc(doc(asController(), 'pairViews', PAIR_ID)));
+    await assertFails(getDoc(doc(asReceiver(), 'sessionViews', SESSION_ID)));
+  });
+
+  it.each([
+    ['members', CONTROLLER, { activePairId: null }],
+    ['receivers', RECEIVER, { activePairId: null }],
+    ['pairs', PAIR_ID, { status: 'REVOKED' }],
+  ] as const)('drops access when canonical %s changes before the old view', async (path, id, patch) => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), path, id), patch, { merge: true });
+    });
+    await assertFails(getDoc(doc(asController(), 'pairViews', PAIR_ID)));
+    await assertFails(getDoc(doc(asController(), 'sessionViews', SESSION_ID)));
   });
 });

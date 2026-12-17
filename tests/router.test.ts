@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Firestore } from 'firebase-admin/firestore';
 import { Member } from '../server/auth';
+import { allowedOrigins } from '../server/admin';
 import { ACTIONS, actionNames, runAction } from '../server/handlers';
 import { corsHeaders, handleRequest } from '../server/router';
 
@@ -25,10 +26,32 @@ const deps = (member: Record<string, unknown> | null, overrides: Record<string, 
 });
 
 describe('CORS', () => {
-  it('allows same-origin, localhost and configured origins', () => {
+  it('allows native requests and only the exact configured browser origins', () => {
     expect(corsHeaders(undefined, [])).not.toBeNull();
-    expect(corsHeaders('http://localhost:5173', [])).not.toBeNull();
+    expect(corsHeaders('http://localhost:5173', [])).toBeNull();
     expect(corsHeaders('https://wakemate.example', ['https://wakemate.example'])).not.toBeNull();
+  });
+
+  it('trusts exact Vercel deployments and explicit HTTPS origins in production', () => {
+    const origins = allowedOrigins({
+      VERCEL_ENV: 'production',
+      VERCEL_URL: 'wake-build.example',
+      VERCEL_PROJECT_PRODUCTION_URL: 'wake.example',
+      WAKEMATE_ALLOWED_ORIGINS: ' https://app.example/,https://app.example:9443,http://localhost:5173,' +
+        'http://insecure.example,https://localhost,https://127.0.0.1,https://unrelated.example/path,null,*',
+    });
+    expect(origins.sort()).toEqual([
+      'https://app.example', 'https://app.example:9443', 'https://wake-build.example', 'https://wake.example',
+    ]);
+    expect(corsHeaders('https://wake.example', origins)?.['Access-Control-Allow-Origin']).toBe('https://wake.example');
+    expect(corsHeaders('https://wake.example.invalid', origins)).toBeNull();
+    expect(corsHeaders('null', origins)).toBeNull();
+  });
+
+  it('only grants local dev access in explicit development mode', () => {
+    expect(allowedOrigins({})).toEqual([]);
+    expect(allowedOrigins({ NODE_ENV: 'development' })).toContain('http://localhost:5173');
+    expect(allowedOrigins({ NODE_ENV: 'development', VERCEL_ENV: 'preview' })).toEqual([]);
   });
 
   it('refuses an unknown origin', () => {
@@ -70,6 +93,36 @@ describe('handleRequest', () => {
     const response = await handleRequest(deps(controllerMember), { method: 'POST', action: 'getMyState', body: {} });
     expect(response.status).toBe(401);
     expect((response.body as { error: { reason: string } }).error.reason).toBe('UNAUTHENTICATED');
+  });
+
+  it.each([
+    { body: {}, contentType: 'text/plain' },
+    { body: {}, contentLength: '20000' },
+    { body: { note: 'ø'.repeat(9000) } },
+    { body: null },
+    { body: [] },
+  ])('bounds JSON objects before verifying credentials', async (request) => {
+    const verifyToken = vi.fn();
+    const response = await handleRequest(deps(controllerMember, { verifyToken }), {
+      method: 'POST', action: 'getMyState', authorization: 'Bearer t', ...request,
+    });
+    expect(response.status).toBe(400);
+    expect(verifyToken).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['auth/argument-error', 401], ['auth/invalid-id-token', 401], ['auth/id-token-expired', 401],
+    ['auth/id-token-revoked', 401], ['auth/user-disabled', 401], ['auth/user-not-found', 401],
+    ['auth/internal-error', 503],
+  ] as const)('sanitizes verifier failure %s', async (code, status) => {
+    const verifyToken = vi.fn().mockRejectedValue({ code, message: 'internal verifier detail' });
+    const response = await handleRequest(deps(controllerMember, { verifyToken }), {
+      method: 'POST', action: 'getMyState', authorization: 'Bearer t',
+      contentType: 'application/json; charset=utf-8', body: {},
+    });
+    expect(response.status).toBe(status);
+    expect(JSON.stringify(response.body)).not.toContain('internal verifier detail');
+    expect(response.headers['Cache-Control']).toBe('no-store');
   });
 
   it('rejects no membership document, an unapproved claim and a disabled member', async () => {

@@ -36,7 +36,6 @@ object AlarmNotifications {
             setSound(null, null) // the foreground service plays the actual audio
             enableVibration(true)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            setBypassDnd(false)
         }
         val status = NotificationChannel(
             CHANNEL_STATUS,
@@ -77,7 +76,7 @@ object AlarmNotifications {
         return NotificationCompat.Builder(context, CHANNEL_ALARM)
             .setSmallIcon(R.drawable.ic_stat_alarm)
             .setContentTitle(context.getString(R.string.alarm_notification_title))
-            .setContentText(senderName?.let { "$it set this alarm" } ?: context.getString(R.string.app_name))
+            .setContentText(senderName ?: "Remote wake-up")
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -85,7 +84,7 @@ object AlarmNotifications {
             // No setSilent here: the channel already carries no sound, and a silent
             // notification can lose its heads-up, which is the fallback when the
             // full-screen intent is denied.
-            .setFullScreenIntent(contentIntent, true)
+            .apply { if (canUseFullScreen(context)) setFullScreenIntent(contentIntent, true) }
             .setContentIntent(contentIntent)
             .addAction(0, context.getString(R.string.alarm_notification_stop), stopPending)
             .build()
@@ -100,6 +99,9 @@ object AlarmNotifications {
 
     /** Honest degraded notice when playback could not start. */
     fun degraded(context: Context, reason: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) return
         val notification = NotificationCompat.Builder(context, CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_stat_alarm)
             .setContentTitle("Alarm could not start")

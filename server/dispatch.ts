@@ -34,6 +34,7 @@ export interface DispatchPlan {
   devicePath: string;
   sessionPath: string;
   token: string;
+  leaseId: string;
   command: CommandPayload;
   ttlSeconds: number;
 }
@@ -88,12 +89,14 @@ export async function claimForDispatch(
   const receiverPath = `${PATHS.receivers}/${asString(outbox.receiverUid)}`;
   const devicePath = `${PATHS.devices}/${asString(outbox.deviceId)}`;
 
-  const [pair, receiver, device, session, attempt] = await Promise.all([
+  const [pair, receiver, device, session, attempt, sender, owner] = await Promise.all([
     store.get(pairPath),
     store.get(receiverPath),
     store.get(devicePath),
     store.get(sessionPath),
     store.get(attemptPath),
+    store.get(`${PATHS.members}/${asString(outbox.controllerUid)}`),
+    store.get(`${PATHS.members}/${asString(outbox.receiverUid)}`),
   ]);
 
   if (!pair || !receiver || !device || !session || !attempt) {
@@ -102,6 +105,14 @@ export async function claimForDispatch(
   }
 
   const stillEligible =
+    owner?.enabled === true && owner.role === 'receiver' &&
+    sender?.activePairId === outbox.pairId && sender?.enabled === true && sender.role === 'controller' &&
+    pair.receiverUid === outbox.receiverUid && pair.controllerUid === outbox.controllerUid &&
+    receiver.activePairId === outbox.pairId && receiver.activeDeviceId === outbox.deviceId &&
+    receiver.activeSessionId === sessionId && device.ownerUid === outbox.receiverUid &&
+    asBool(device.fcmTokenValid) && asBool((device.readiness as DocData | undefined)?.ready) &&
+    session.pairId === outbox.pairId && session.deviceId === outbox.deviceId &&
+    asNumber(session.expiresAtMs) > nowMs &&
     asString(pair.status) === 'ACTIVE' &&
     asNumber(pair.pairEpoch) === asNumber(outbox.pairEpoch) &&
     asBool(receiver.armed) &&
@@ -141,6 +152,7 @@ export async function claimForDispatch(
       devicePath,
       sessionPath,
       token,
+      leaseId,
       command,
       ttlSeconds: fcmTtlSeconds(command, nowMs),
     },
@@ -161,6 +173,9 @@ export async function recordDispatchResult(
   record: DispatchRecord,
   nowMs: number,
 ): Promise<void> {
+  const lease = await store.get(plan.outboxPath);
+  if (!lease || lease.leaseId !== plan.leaseId || lease.status !== 'QUEUED') return;
+  const boundDevice = record.permanent ? await store.get(plan.devicePath) : null;
   const session = await store.get(plan.sessionPath);
   const attempt = await store.get(plan.attemptPath);
 
@@ -186,12 +201,14 @@ export async function recordDispatchResult(
     if (attempt) {
       store.set(plan.attemptPath, { dispatchStatus: 'SEND_FAILED', updatedAtMs: nowMs }, { merge: true });
     }
-    if (record.permanent) {
+    if (record.permanent && boundDevice?.fcmToken === plan.token &&
+        boundDevice.registrationEpoch === Number(plan.command.registrationEpoch)) {
       store.set(plan.devicePath, { fcmTokenValid: false, updatedAtMs: nowMs }, { merge: true });
     }
   }
 
-  if (session) {
+  if (session?.status === 'OPEN' && session.activeAttemptId === plan.attemptId) {
+    session.updatedAtMs = nowMs;
     const nextAttempt = attempt
       ? {
           ...attempt,
@@ -247,10 +264,11 @@ export async function dispatchAttempt(deps: DispatchDeps, attemptId: string): Pr
     }
 
     const plan = claim.plan;
+    const sendTime = deps.now();
+    if (sendTime >= Number(plan.command.expiresAtMs)) return { attemptId, status: 'SKIPPED', reason: 'EXPIRED' };
+    let messageId: string;
     try {
-      const messageId = await deps.transport.send(plan.token, plan.command, plan.ttlSeconds);
-      await deps.tx.run((store) => recordDispatchResult(store, plan, { ok: true, messageId }, deps.now()));
-      return { attemptId, status: 'FCM_ACCEPTED', messageId };
+      messageId = await deps.transport.send(plan.token, plan.command, fcmTtlSeconds(plan.command, sendTime));
     } catch (error) {
       const permanent = error instanceof PermanentTransportError;
       const errorCode = error instanceof Error && 'code' in error ? String((error as { code: unknown }).code) : 'unknown';
@@ -260,7 +278,12 @@ export async function dispatchAttempt(deps: DispatchDeps, attemptId: string): Pr
         return { attemptId, status: 'SEND_FAILED', errorCode };
       }
       await sleep(300 * (send + 1));
+      continue;
     }
+    // A write failure after FCM acceptance is *not* a send failure. Leave
+    // the lease in place; every retry would carry the same attempt id.
+    await deps.tx.run((store) => recordDispatchResult(store, plan, { ok: true, messageId }, deps.now()));
+    return { attemptId, status: 'FCM_ACCEPTED', messageId };
   }
 
   return { attemptId, status: 'SEND_FAILED', errorCode: 'attempts_exhausted' };

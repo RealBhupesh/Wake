@@ -1,6 +1,17 @@
 package app.wakemate.privatealarm.ui.screens
 
+import android.app.TimePickerDialog
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
+import app.wakemate.privatealarm.ui.theme.Ink
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -124,53 +135,52 @@ fun WelcomeScreen(
 }
 
 @Composable
-fun SetupScreen(
-    readiness: ReadinessPayload?,
-    onReadiness: (ReadinessPayload) -> Unit,
-    onTestAlarm: () -> Unit,
-    onContinue: () -> Unit,
-) {
-    val current = readiness ?: ReadinessPayload(false, false, false, false)
+fun SetupScreen(state: UiState, onSettings: (String) -> Unit, onTestAlarm: () -> Unit, onContinue: () -> Unit) {
+    val ready = state.readiness ?: return
     Screen(
-        title = "Setup checklist",
-        subtitle = "Remote wake-ups only work when the phone is allowed to wake itself. These switches are what you have actually granted.",
+        title = if (state.configured) "Set up your alarm" else "WakeMate · local test",
+        subtitle = if (state.configured) "Check your alarm before pairing. You can change these settings anytime."
+            else "This build has no Firebase configuration. You can test the sound here, but pairing and remote wake-ups are unavailable.",
     ) {
+        MessageBanner(state)
         SectionCard {
-            ToggleRow("Notifications allowed", current.notifications) { onReadiness(current.copy(notifications = it)) }
-            ToggleRow("Foreground service allowed", current.foregroundService) { onReadiness(current.copy(foregroundService = it)) }
-            ToggleRow("Full-screen alarm allowed", current.fullScreen) { onReadiness(current.copy(fullScreen = it)) }
-            ToggleRow("Exact alarm access", current.exactAlarm) { onReadiness(current.copy(exactAlarm = it)) }
-            ToggleRow("Do Not Disturb allows alarms", current.dndAllowsAlarms) { onReadiness(current.copy(dndAllowsAlarms = it)) }
+            Text("Required for wake-ups", style = MaterialTheme.typography.labelLarge)
+            Fact("Alarm notifications", if (ready.notifications) "Allowed" else "Blocked")
+            if (!ready.notifications) {
+                Button(onClick = { onSettings("notifications") }) { Text("Allow notifications") }
+                TextButton(onClick = { onSettings("app") }) { Text("Open app settings") }
+            }
+            Fact("Alarm volume", if (ready.alarmVolumeAudible) "On" else "Muted")
+            Fact("Do Not Disturb", if (ready.dndAllowsAlarms) "Alarms allowed" else "Check settings")
+            OutlinedButton(onClick = { onSettings("sound") }) { Text("Sound settings") }
+            Text("A five-second test uses your phone’s alarm volume. It won’t alert your friend.")
+            Button(onClick = onTestAlarm, enabled = ready.ready, modifier = Modifier.fillMaxWidth()) { Text("Play test alarm") }
         }
         SectionCard {
-            Text("Test the alarm", style = MaterialTheme.typography.labelLarge)
-            Text(
-                "Play the alarm tone for five seconds to check the volume and the sound you chose.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Button(onClick = onTestAlarm, modifier = Modifier.fillMaxWidth()) { Text("Play test alarm") }
+            Text("Optional access", style = MaterialTheme.typography.labelLarge)
+            Text(if (ready.fullScreen) "Full-screen alerts allowed." else "Use Stop in the notification if the alarm screen doesn’t open.")
+            if (!ready.fullScreen) TextButton(onClick = { onSettings("full") }) { Text("Full-screen alerts") }
+            Text(if (ready.exactAlarm) "Exact backup alarms allowed." else "Without exact access, a backup may ring late.")
+            if (!ready.exactAlarm) TextButton(onClick = { onSettings("exact") }) { Text("Alarms & reminders") }
         }
         SectionCard {
-            Text("iQOO / Vivo background settings", style = MaterialTheme.typography.labelLarge)
-            Text(
-                "In Settings, allow WakeMate to auto-start, set battery usage to unrestricted, and allow alarms and reminders " +
-                    "and full-screen alerts. WakeMate cannot change those settings for you.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
+            Text("iQOO / Vivo", style = MaterialTheme.typography.labelLarge)
+            Text("Check auto-start and battery restrictions. Test with the screen locked and the charger unplugged before relying on this phone.")
+            TextButton(onClick = { onSettings("app") }) { Text("Open app settings") }
         }
-        Button(onClick = onContinue, modifier = Modifier.fillMaxWidth()) { Text("Continue") }
+        if (state.configured) Button(onClick = onContinue, modifier = Modifier.fillMaxWidth()) { Text("Continue") }
     }
 }
 
 @Composable
 private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onChange),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -184,6 +194,7 @@ fun HomeScreen(
     onOpenDiagnostics: () -> Unit,
     onOpenHistory: () -> Unit,
     onSync: () -> Unit,
+    onSetup: () -> Unit,
 ) {
     val authority = state.authority
     val remote = state.remote
@@ -193,7 +204,7 @@ fun HomeScreen(
             "${it.endMinute / 60}:${(it.endMinute % 60).toString().padStart(2, '0')} (${it.timezone})"
     } ?: "—"
 
-    Screen(title = "Good evening", subtitle = remote?.receiver?.displayName ?: "Not paired yet") {
+    Screen(title = "WakeMate", subtitle = remote?.receiver?.displayName) {
         MessageBanner(state)
         SectionCard {
             Row(
@@ -211,11 +222,20 @@ fun HomeScreen(
                 }
                 Switch(
                     checked = authority?.armed == true,
-                    enabled = !state.busy && authority?.hasAuthority == true,
+                    enabled = authority?.armed == true || (!state.busy && authority?.hasAuthority == true && state.readiness?.ready == true),
                     onCheckedChange = onToggleArmed,
                 )
             }
             Text("Allowed: $window", style = MaterialTheme.typography.bodyMedium)
+            if (authority?.fallbackEnabled == true) {
+                val next = app.wakemate.privatealarm.alarms.NextOccurrence.next(
+                    System.currentTimeMillis(), authority.fallbackMinute, authority.fallbackDays, authority.timezone,
+                )
+                Text("Next backup: " + (next?.let { java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it)) } ?: "Check setup"))
+            }
+            if (authority?.pendingRevocation != null) Text("Blocked here. Connect to finish unpairing.")
+            Text(if (state.readiness?.ready == true) "Alarm settings ready" else "Check setup before arming")
+            remote?.pair?.controllerDisplayName?.let { Text("Friend: $it") }
             Text(
                 "Pairing: ${pairStatus.lowercase()}",
                 style = MaterialTheme.typography.bodyMedium,
@@ -225,12 +245,13 @@ fun HomeScreen(
 
         Button(
             onClick = onTestAlarm,
-            colors = ButtonDefaults.buttonColors(containerColor = Coral),
+            colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Ink),
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Test alarm") }
 
         SectionCard {
             Text("Next steps", style = MaterialTheme.typography.labelLarge)
+            OutlinedButton(onClick = onSetup, modifier = Modifier.fillMaxWidth()) { Text("Check setup") }
             OutlinedButton(onClick = onOpenPairing, modifier = Modifier.fillMaxWidth()) { Text("Pairing") }
             OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) { Text("Settings") }
             OutlinedButton(onClick = onOpenDiagnostics, modifier = Modifier.fillMaxWidth()) { Text("Diagnostics") }
@@ -242,48 +263,77 @@ fun HomeScreen(
 
 @Composable
 fun PairingScreen(
-    state: UiState,
-    onCreateCode: () -> Unit,
-    onResolve: (String, Boolean) -> Unit,
-    onRevoke: () -> Unit,
+    state: UiState, onCreateCode: () -> Unit, onResolve: (String, Boolean) -> Unit, onRevoke: () -> Unit,
+    onRefresh: () -> Unit, onExpire: () -> Unit,
 ) {
-    val pendingPairId = state.remote?.receiver?.pendingPairId
-    Screen(title = "Pairing", subtitle = "A friend can ring your alarm only after you approve this code.") {
+    val pair = state.remote?.pair
+    val code = state.pairCode
+    var confirm by remember { mutableStateOf(false) }
+    Screen(title = "Pair a friend", subtitle = "Your friend can use mobile data or any Wi-Fi. Share the code privately.") {
+        MessageBanner(state)
         SectionCard {
-            if (state.pairCode != null) {
-                Text("Share this code", style = MaterialTheme.typography.labelLarge)
-                Text(
-                    state.pairCode.code,
-                    style = MaterialTheme.typography.headlineLarge,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    "It works once, expires in 10 minutes, and is not stored on the server.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            } else {
-                Button(onClick = onCreateCode, modifier = Modifier.fillMaxWidth()) { Text("Create pairing code") }
-            }
-        }
-
-        if (pendingPairId != null) {
-            SectionCard {
-                Text("A friend entered your code", style = MaterialTheme.typography.labelLarge)
-                Text("Approve only if you were expecting this.", style = MaterialTheme.typography.bodyMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = { onResolve(pendingPairId, true) }, modifier = Modifier.weight(1f)) { Text("Approve") }
-                    OutlinedButton(onClick = { onResolve(pendingPairId, false) }, modifier = Modifier.weight(1f)) { Text("Reject") }
+            when {
+                state.authority?.pendingRevocation != null -> Text("Access is blocked here. Sync to finish removing the pairing.")
+                pair?.status == "PENDING" && state.remote?.receiver?.pendingPairId == pair.pairId -> {
+                    Text("Pair with ${pair.controllerDisplayName}?", style = MaterialTheme.typography.headlineSmall)
+                    Text("Approve only if you recognise this person. Pairing does not turn on the alarm.")
+                    Button(enabled = !state.busy, onClick = { onResolve(pair.pairId, true) }) { Text("Approve pairing") }
+                    OutlinedButton(enabled = !state.busy, onClick = { onResolve(pair.pairId, false) }) { Text("Reject") }
+                }
+                pair?.status == "ACTIVE" || state.authority?.pairId != null -> {
+                    Text("Paired with ${pair?.controllerDisplayName ?: "your friend"}")
+                    Text("Use the Home switch to allow remote alarms during your chosen hours.")
+                    OutlinedButton(onClick = { confirm = true }) { Text("Remove pairing") }
+                }
+                code != null -> {
+                    val clipboard = LocalClipboardManager.current
+                    var seconds by remember(code) { mutableStateOf(0L) }
+                    LaunchedEffect(code) {
+                        do {
+                            seconds = ((code.expiresAtMs - System.currentTimeMillis() + 999) / 1000).coerceAtLeast(0)
+                            if (seconds == 0L) { onExpire(); break }
+                            delay(1000)
+                        } while (true)
+                    }
+                    if (seconds > 0) {
+                        Text(code.code, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                        Text("One use · expires in %d:%02d".format(seconds / 60, seconds % 60))
+                        Button(onClick = { clipboard.setText(AnnotatedString(code.code)) }) { Text("Copy code") }
+                        Text("Waiting for your friend to enter this code…")
+                    }
+                }
+                else -> Button(onClick = onCreateCode, enabled = !state.busy && state.authority?.deviceId != null) {
+                    Text("Create pairing code")
                 }
             }
         }
+        TextButton(onClick = onRefresh, enabled = !state.busy) { Text("Check pairing now") }
+        if (confirm) AlertDialog(
+            onDismissRequest = { confirm = false }, title = { Text("Remove this friend?") },
+            text = { Text("Remote access stops here immediately. Both phones must pair again after removal.") },
+            confirmButton = { TextButton(onClick = { confirm = false; onRevoke() }) { Text("Remove") } },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        )
+    }
+}
 
-        SectionCard {
-            Text("Remove pairing", style = MaterialTheme.typography.labelLarge)
-            Text(
-                "Removes remote access immediately on this phone and stops any alarm.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            OutlinedButton(onClick = onRevoke, modifier = Modifier.fillMaxWidth()) { Text("Unpair") }
+@Composable
+private fun PickTime(label: String, minutes: Int, onChange: (Int) -> Unit) {
+    val context = LocalContext.current
+    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+        TimePickerDialog(context, { _, hour, minute -> onChange(hour * 60 + minute) }, minutes / 60, minutes % 60, true).show()
+    }) { Text("%s · %02d:%02d".format(label, minutes / 60, minutes % 60)) }
+}
+
+@Composable
+private fun Days(days: Set<Int>, change: (Set<Int>) -> Unit) {
+    (0..6).chunked(3).forEach { group ->
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            group.forEach { day ->
+                val name = listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")[day]
+                FilterChip(selected = day in days, label = { Text(name) },
+                    onClick = { change(if (day in days) days - day else days + day) })
+            }
         }
     }
 }
@@ -292,65 +342,53 @@ fun PairingScreen(
 fun SettingsScreen(
     state: UiState,
     onSave: (Set<Int>, Int, Int, String, Boolean, Boolean, Int) -> Unit,
+    onFallback: (Boolean, Int, Set<Int>) -> Unit,
     onSignOut: () -> Unit,
 ) {
-    val authority = state.authority
-    var days by remember(authority) { mutableStateOf(authority?.allowedDays ?: (0..6).toSet()) }
-    var start by remember(authority) { mutableStateOf(authority?.startMinute ?: 330) }
-    var end by remember(authority) { mutableStateOf(authority?.endMinute ?: 420) }
-    var confirmation by remember(authority) { mutableStateOf(authority?.requireConfirmation ?: false) }
-    var repeat by remember(authority) { mutableStateOf(authority?.localRepeatEnabled ?: false) }
-    var maxRing by remember(authority) { mutableStateOf(authority?.maxRingSeconds ?: 90) }
-
-    Screen(title = "Settings", subtitle = "Hard limits: 90 seconds per ring, five attempts per wake-up, ten a day.") {
+    val owner = state.authority ?: return
+    var days by remember(owner.policyRevision) { mutableStateOf(owner.allowedDays) }
+    var start by remember(owner.policyRevision) { mutableStateOf(owner.startMinute) }
+    var end by remember(owner.policyRevision) { mutableStateOf(owner.endMinute) }
+    var zone by remember(owner.policyRevision) { mutableStateOf(owner.timezone) }
+    var confirmation by remember(owner.policyRevision) { mutableStateOf(owner.requireConfirmation) }
+    var maxRing by remember(owner.policyRevision) { mutableStateOf(owner.maxRingSeconds) }
+    var backup by remember { mutableStateOf(owner.fallbackEnabled) }
+    var minute by remember { mutableStateOf(owner.fallbackMinute) }
+    var backupDays by remember { mutableStateOf(owner.fallbackDays) }
+    Screen(title = "Settings", subtitle = "Up to 90 seconds per alarm, five attempts per session and ten a day.") {
         MessageBanner(state)
         SectionCard {
-            Text("Allowed window", style = MaterialTheme.typography.labelLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = "${start / 60}:${(start % 60).toString().padStart(2, '0')}",
-                    onValueChange = {},
-                    label = { Text("Start") },
-                    readOnly = true,
-                    modifier = Modifier.weight(1f),
-                )
-                OutlinedTextField(
-                    value = "${end / 60}:${(end % 60).toString().padStart(2, '0')}",
-                    onValueChange = {},
-                    label = { Text("End") },
-                    readOnly = true,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { start = (start - 15 + 1440) % 1440 }) { Text("-15") }
-                OutlinedButton(onClick = { start = (start + 15) % 1440 }) { Text("+15") }
-                OutlinedButton(onClick = { end = (end - 15 + 1440) % 1440 }) { Text("end -15") }
-                OutlinedButton(onClick = { end = (end + 15) % 1440 }) { Text("end +15") }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("S", "M", "T", "W", "T", "F", "S").forEachIndexed { index, label ->
-                    val selected = days.contains(index)
-                    OutlinedButton(onClick = {
-                        days = if (selected) days - index else days + index
-                    }) { Text(label, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal) }
-                }
-            }
+            Text("Allowed hours", style = MaterialTheme.typography.labelLarge)
+            PickTime("Start", start) { start = it }
+            PickTime("End", end) { end = it }
+            if (start == end) Text("Equal times allow the full selected day.")
+            if (start > end) Text("Ends the following day.")
+            Days(days) { days = it }
+            OutlinedTextField(value = zone, onValueChange = { zone = it }, singleLine = true,
+                label = { Text("Time zone, e.g. Asia/Kolkata") })
+            TextButton(onClick = { zone = java.time.ZoneId.systemDefault().id }) { Text("Use phone time zone") }
             ToggleRow("Ask a maths question to confirm awake", confirmation) { confirmation = it }
-            ToggleRow("Repeat locally within the session limits", repeat) { repeat = it }
-            ToggleRow("Ring for the full 90 seconds", maxRing == 90) { maxRing = if (it) 90 else 45 }
+            ToggleRow("Ring for 90 seconds instead of 45", maxRing == 90) { maxRing = if (it) 90 else 45 }
             Button(
-                onClick = {
-                    onSave(days, start, end, authority?.timezone ?: "Asia/Kolkata", confirmation, repeat, maxRing)
-                },
-                enabled = authority?.hasAuthority == true,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Save window") }
+                onClick = { onSave(days, start, end, zone, confirmation, false, maxRing) },
+                enabled = !state.busy && days.isNotEmpty() && owner.deviceId != null &&
+                    runCatching { java.time.ZoneId.of(zone) }.isSuccess,
+            ) { Text("Save allowed hours") }
         }
         SectionCard {
-            Text("Account", style = MaterialTheme.typography.labelLarge)
-            TextButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) { Text("Sign out") }
+            Text("Backup on this phone · ${owner.timezone}", style = MaterialTheme.typography.labelLarge)
+            ToggleRow("Independent local alarm", backup) { backup = it }
+            Text("Works without internet, even with remote wake-ups off. Signing out cancels this backup.")
+            if (backup) {
+                PickTime("Backup time", minute) { minute = it }
+                Days(backupDays) { backupDays = it }
+                if (state.readiness?.exactAlarm != true) Text("Approximate only. Allow exact alarms in setup for better timing.")
+            }
+            Button(enabled = !backup || backupDays.isNotEmpty(), onClick = { onFallback(backup, minute, backupDays) }) {
+                Text("Save backup")
+            }
         }
+        TextButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) { Text("Sign out") }
     }
 }
 
@@ -359,6 +397,7 @@ fun DiagnosticsScreen(state: UiState, onSync: () -> Unit) {
     val device = state.remote?.receiver?.device
     val authority = state.authority
     Screen(title = "Diagnostics", subtitle = "Only what this app can actually observe.") {
+        MessageBanner(state)
         SectionCard {
             Fact("Signed in", if (state.signedIn) "yes" else "no")
             Fact("Approved", if (state.approved) "yes" else "no")
@@ -367,9 +406,9 @@ fun DiagnosticsScreen(state: UiState, onSync: () -> Unit) {
             Fact("Pair id", authority?.pairId ?: "not paired")
             Fact("Policy revision", authority?.policyRevision?.toString() ?: "—")
             Fact("Armed", if (authority?.armed == true) "yes" else "no")
-            Fact("FCM token valid", if (device?.fcmTokenValid != false) "yes" else "no")
+            Fact("FCM token valid", device?.fcmTokenValid?.let { if (it) "yes" else "no" } ?: "unknown")
             Fact("Last contact", device?.lastContactAtMs?.let { java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it)) } ?: "—")
-            Fact("Pending acknowledgments", state.notice ?: "see history")
+            Fact("Pending acknowledgments", state.pendingCount.toString())
         }
         Button(onClick = onSync, modifier = Modifier.fillMaxWidth()) { Text("Sync now") }
     }
@@ -378,18 +417,25 @@ fun DiagnosticsScreen(state: UiState, onSync: () -> Unit) {
 @Composable
 private fun Fact(label: String, value: String) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, style = MaterialTheme.typography.bodyMedium)
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
     }
 }
 
 @Composable
 fun HistoryScreen(state: UiState) {
     val session: app.wakemate.privatealarm.network.SessionState? = state.remote?.session
-    Screen(title = "History", subtitle = "Retention is 30 days on the server.") {
+    Screen(title = "History", subtitle = "Latest remote attempts on this phone. Local tests never report to your friend.") {
+        state.history.forEach { row ->
+            SectionCard {
+                Text(java.text.DateFormat.getDateTimeInstance().format(java.util.Date(row.requestedAtMs)))
+                Fact("Attempt ${row.sequence}", row.state.lowercase())
+                row.terminalReason?.let { Text(it.replace('_', ' ')) }
+            }
+        }
         SectionCard {
             if (session == null) {
-                Text("No wake-up recorded yet.", style = MaterialTheme.typography.bodyMedium)
+                if (state.history.isEmpty()) Text("No wake-up recorded yet.", style = MaterialTheme.typography.bodyMedium)
             } else {
                 Fact("Session", session.sessionId.take(8))
                 Fact("Status", session.status)

@@ -20,10 +20,15 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
  * Durable receiver authority and settings. Everything the local policy check
  * needs lives here, so a command can be judged with no network at all.
  */
-class ReceiverPrefs(private val context: Context) {
+class ReceiverPrefs(private val store: DataStore<Preferences>) {
+    constructor(context: Context) : this(context.dataStore)
+
 
     data class Authority(
         val installationId: String,
+        val ownerUid: String?,
+        val pendingRevocation: String?,
+        val awakeWindow: String?,
         val deviceId: String?,
         val deviceRegistrationEpoch: Int,
         val pairId: String?,
@@ -48,6 +53,9 @@ class ReceiverPrefs(private val context: Context) {
     }
 
     private object Keys {
+        val ownerUid = stringPreferencesKey("owner_uid")
+        val pendingRevocation = stringPreferencesKey("pending_revocation")
+        val awakeWindow = stringPreferencesKey("awake_window")
         val installationId = stringPreferencesKey("installation_id")
         val deviceId = stringPreferencesKey("device_id")
         val deviceEpoch = intPreferencesKey("device_registration_epoch")
@@ -66,12 +74,14 @@ class ReceiverPrefs(private val context: Context) {
         val fallbackMinute = intPreferencesKey("fallback_minute")
         val fallbackDays = stringSetPreferencesKey("fallback_days")
         val remoteBlockedLocally = booleanPreferencesKey("remote_blocked_locally")
-        val terminalAttempts = stringSetPreferencesKey("terminal_attempts")
         val awakeSessionIds = stringSetPreferencesKey("awake_sessions")
     }
 
-    val authority: Flow<Authority> = context.dataStore.data.map { prefs ->
+    val authority: Flow<Authority> = store.data.map { prefs ->
         Authority(
+            ownerUid = prefs[Keys.ownerUid],
+            pendingRevocation = prefs[Keys.pendingRevocation],
+            awakeWindow = prefs[Keys.awakeWindow],
             installationId = prefs[Keys.installationId] ?: "",
             deviceId = prefs[Keys.deviceId],
             deviceRegistrationEpoch = prefs[Keys.deviceEpoch] ?: 0,
@@ -95,96 +105,135 @@ class ReceiverPrefs(private val context: Context) {
 
     suspend fun snapshot(): Authority = authority.first()
 
-    suspend fun ensureInstallationId(): String {
-        val existing = context.dataStore.data.first()[Keys.installationId]
-        if (!existing.isNullOrBlank()) return existing
-        val created = UUID.randomUUID().toString()
-        context.dataStore.edit { it[Keys.installationId] = created }
-        return created
+    suspend fun bindAccount(uid: String) {
+        store.edit {
+            if (it[Keys.ownerUid] != uid) {
+                it.clear()
+                it[Keys.ownerUid] = uid
+                it[Keys.remoteBlockedLocally] = true
+            }
+            if (it[Keys.installationId].isNullOrBlank()) it[Keys.installationId] = UUID.randomUUID().toString()
+        }
     }
 
-    suspend fun setDevice(deviceId: String, registrationEpoch: Int, policyRevision: Int) {
-        context.dataStore.edit {
+    suspend fun setDevice(owner: String, deviceId: String, epoch: Int, revision: Int, armed: Boolean) {
+        store.edit {
+            check(it[Keys.ownerUid] == owner && it[Keys.installationId] == deviceId)
+            // A token refresh must not copy a new server revision onto an old window.
+            if (it[Keys.deviceId] != deviceId || it[Keys.deviceEpoch] != epoch ||
+                revision != it[Keys.policyRevision] || !armed) {
+                it[Keys.armed] = false
+            }
             it[Keys.deviceId] = deviceId
-            it[Keys.deviceEpoch] = registrationEpoch
-            it[Keys.policyRevision] = policyRevision
+            it[Keys.deviceEpoch] = epoch
         }
     }
 
-    suspend fun setPair(pairId: String, pairEpoch: Int) {
-        context.dataStore.edit {
-            it[Keys.pairId] = pairId
-            it[Keys.pairEpoch] = pairEpoch
+    // No response to a background refresh can arm this phone. Only the exact
+    // acknowledgement of an explicit arm request clears the local block.
+    suspend fun applySnapshot(state: app.wakemate.privatealarm.network.MyState) {
+        val receiver = checkNotNull(state.receiver)
+        val device = receiver.device
+        val pair = state.pair?.takeIf { it.status == "ACTIVE" }
+        store.edit {
+            if (it[Keys.ownerUid] != state.uid || receiver.policyRevision < (it[Keys.policyRevision] ?: 0)) return@edit
+            val registered = device != null && device.enabled && device.fcmTokenValid &&
+                device.deviceId == it[Keys.deviceId] && device.registrationEpoch == it[Keys.deviceEpoch]
+            val samePair = pair != null && pair.pairId == it[Keys.pairId] && pair.pairEpoch == it[Keys.pairEpoch]
+            if (!registered || !samePair || !receiver.armed || it[Keys.remoteBlockedLocally] == true) {
+                it[Keys.armed] = false
+            }
+            if (!registered) {
+                it.remove(Keys.deviceId)
+                it.remove(Keys.deviceEpoch)
+            }
+            if (pair != null && it[Keys.pendingRevocation] == null) {
+                it[Keys.pairId] = pair.pairId
+                it[Keys.pairEpoch] = pair.pairEpoch
+            } else {
+                it.remove(Keys.pairId)
+                it.remove(Keys.pairEpoch)
+            }
+            it[Keys.policyRevision] = receiver.policyRevision
+            it[Keys.allowedDays] = receiver.allowedDays.map(Int::toString).toSet()
+            it[Keys.startMinute] = receiver.startMinute
+            it[Keys.endMinute] = receiver.endMinute
+            it[Keys.timezone] = receiver.timezone
+            it[Keys.requireConfirmation] = receiver.requireConfirmation
+            it[Keys.localRepeat] = receiver.localRepeatEnabled
+            it[Keys.maxRingSeconds] = receiver.maxRingSeconds
         }
     }
 
-    suspend fun setPolicy(
-        armed: Boolean,
-        allowedDays: Set<Int>,
-        startMinute: Int,
-        endMinute: Int,
-        timezone: String,
-        requireConfirmation: Boolean,
-        localRepeatEnabled: Boolean,
-        maxRingSeconds: Int,
-        policyRevision: Int,
-    ) {
-        context.dataStore.edit {
-            it[Keys.armed] = armed
-            it[Keys.allowedDays] = allowedDays.map(Int::toString).toSet()
-            it[Keys.startMinute] = startMinute
-            it[Keys.endMinute] = endMinute
-            it[Keys.timezone] = timezone
-            it[Keys.requireConfirmation] = requireConfirmation
-            it[Keys.localRepeat] = localRepeatEnabled
-            it[Keys.maxRingSeconds] = maxRingSeconds
-            it[Keys.policyRevision] = policyRevision
+    suspend fun savePolicy(before: Authority, policy: app.wakemate.privatealarm.network.PolicyState, arm: Boolean = false) {
+        store.edit {
+            check(it[Keys.ownerUid] == before.ownerUid && it[Keys.policyRevision] == before.policyRevision)
+            if (arm) {
+                check(policy.armed && before.hasAuthority && before.pairId == it[Keys.pairId] &&
+                    before.deviceId == it[Keys.deviceId] && it[Keys.pendingRevocation] == null)
+                it.remove(Keys.awakeWindow)
+                it[Keys.remoteBlockedLocally] = false
+            }
+            it[Keys.armed] = policy.armed && (arm || it[Keys.armed] == true) && it[Keys.remoteBlockedLocally] != true
+            it[Keys.allowedDays] = policy.allowedDays.map(Int::toString).toSet()
+            it[Keys.startMinute] = policy.startMinute
+            it[Keys.endMinute] = policy.endMinute
+            it[Keys.timezone] = policy.timezone
+            it[Keys.requireConfirmation] = policy.requireConfirmation
+            it[Keys.localRepeat] = policy.localRepeatEnabled
+            it[Keys.maxRingSeconds] = policy.maxRingSeconds
+            it[Keys.policyRevision] = policy.policyRevision
+        }
+    }
+
+    suspend fun block(revoke: Boolean = false) {
+        store.edit {
+            it[Keys.armed] = false
+            it[Keys.remoteBlockedLocally] = true
+            if (revoke) {
+                val pair = it[Keys.pairId]
+                if (pair != null) it[Keys.pendingRevocation] = pair
+                it.remove(Keys.pairId)
+                it.remove(Keys.pairEpoch)
+            }
+        }
+    }
+
+    suspend fun revoked(pairId: String) {
+        store.edit {
+            if (it[Keys.pendingRevocation] == pairId) it.remove(Keys.pendingRevocation)
         }
     }
 
     suspend fun setFallback(enabled: Boolean, minute: Int, days: Set<Int>) {
-        context.dataStore.edit {
+        store.edit {
             it[Keys.fallbackEnabled] = enabled
             it[Keys.fallbackMinute] = minute
             it[Keys.fallbackDays] = days.map(Int::toString).toSet()
         }
     }
 
-    /** Local disable wins over anything the server says until reconciliation. */
-    suspend fun setRemoteBlockedLocally(blocked: Boolean) {
-        context.dataStore.edit { it[Keys.remoteBlockedLocally] = blocked }
-    }
-
-    suspend fun markTerminalAttempt(attemptId: String) {
-        context.dataStore.edit { prefs ->
-            val current = prefs[Keys.terminalAttempts]?.toMutableSet() ?: mutableSetOf()
-            current.add(attemptId)
-            prefs[Keys.terminalAttempts] = current.takeLast(50).toSet()
-        }
-    }
-
-    suspend fun isTerminalAttempt(attemptId: String): Boolean =
-        context.dataStore.data.first()[Keys.terminalAttempts]?.contains(attemptId) == true
-
-    suspend fun markSessionAwake(sessionId: String) {
-        context.dataStore.edit { prefs ->
+    suspend fun markSessionAwake(sessionId: String, windowKey: String?) {
+        store.edit { prefs ->
+            if (windowKey != null) prefs[Keys.awakeWindow] = windowKey
             val current = prefs[Keys.awakeSessionIds]?.toMutableSet() ?: mutableSetOf()
             current.add(sessionId)
-            prefs[Keys.awakeSessionIds] = current.takeLast(20).toSet()
+            prefs[Keys.awakeSessionIds] = current.toList().takeLast(20).toSet()
         }
     }
 
     suspend fun isSessionAwake(sessionId: String): Boolean =
-        context.dataStore.data.first()[Keys.awakeSessionIds]?.contains(sessionId) == true
+        store.data.first()[Keys.awakeSessionIds]?.contains(sessionId) == true
 
     /** Sign-out and unpair clear local authority completely; nothing auto-re-arms. */
     suspend fun clearAuthority() {
-        context.dataStore.edit {
+        store.edit {
             it.remove(Keys.deviceId)
             it.remove(Keys.deviceEpoch)
             it.remove(Keys.pairId)
             it.remove(Keys.pairEpoch)
             it.remove(Keys.policyRevision)
+            it[Keys.fallbackEnabled] = false
             it[Keys.armed] = false
             it[Keys.remoteBlockedLocally] = true
         }

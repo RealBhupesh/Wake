@@ -56,6 +56,7 @@ export function baseStore(overrides: WorldOverrides = {}): MemoryStore {
     [`pairs/${PAIR_ID}`]: pair,
     [`receivers/${RECEIVER_UID}`]: receiver,
     [`devices/${DEVICE_ID}`]: device,
+    [`members/${RECEIVER_UID}`]: { role: 'receiver', enabled: true, displayName: 'Bhupesh' },
     [`members/${CONTROLLER_UID}`]: { role: 'controller', enabled: true, displayName: 'Aarav', activePairId: PAIR_ID },
     ...(overrides.extra ?? {}),
   });

@@ -70,7 +70,7 @@ export function validateCommand(payload: unknown): CommandPayload {
 
 /** Expired commands are rejected at both ends, including after reconnection. */
 export function isCommandExpired(command: CommandPayload, nowMs: number, allowedSkewMs = 0): boolean {
-  return nowMs > Number(command.expiresAtMs) + allowedSkewMs;
+  return nowMs >= Number(command.expiresAtMs) + allowedSkewMs;
 }
 
 /** FCM lifespan, clamped to the remaining validity of the command. */

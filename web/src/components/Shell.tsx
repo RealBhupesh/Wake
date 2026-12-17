@@ -1,8 +1,18 @@
-import { ReactNode } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { ReactNode, useEffect, useRef } from 'react';
+import { Link, NavLink, useLocation } from 'react-router-dom';
 
 export function Shell({ children, title }: { children: ReactNode; title?: string }): JSX.Element {
-  const location = useLocation();
+  const { pathname } = useLocation();
+  const main = useRef<HTMLElement>(null);
+  useEffect(() => {
+    document.title = title ? `${title} · WakeMate` : 'WakeMate';
+    return () => { document.title = 'WakeMate'; };
+  }, [title]);
+  useEffect(() => {
+    main.current?.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }, [pathname]);
+
   return (
     <div className="app">
       <header className="app-header">
@@ -11,19 +21,13 @@ export function Shell({ children, title }: { children: ReactNode; title?: string
           <span className="brand-name">WakeMate</span>
         </Link>
         <nav className="app-nav" aria-label="Main">
-          <Link to="/" className={location.pathname === '/' ? 'active' : ''}>
-            Wake
-          </Link>
-          <Link to="/install" className={location.pathname === '/install' ? 'active' : ''}>
-            Install
-          </Link>
-          <Link to="/settings" className={location.pathname === '/settings' ? 'active' : ''}>
-            Settings
-          </Link>
+          <NavLink to="/" end>Wake</NavLink>
+          <NavLink to="/install">Install</NavLink>
+          <NavLink to="/settings">Settings</NavLink>
         </nav>
       </header>
-      <main className="app-main">
-        {title ? <h1 className="page-title">{title}</h1> : null}
+      <main className="app-main" ref={main} tabIndex={-1} aria-label={title ?? 'Wake'}>
+        <h1 className={title ? 'page-title' : 'visually-hidden'}>{title ?? 'Wake'}</h1>
         {children}
       </main>
     </div>

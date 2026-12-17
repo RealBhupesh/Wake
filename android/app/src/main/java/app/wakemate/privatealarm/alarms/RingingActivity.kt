@@ -1,6 +1,11 @@
 package app.wakemate.privatealarm.alarms
 
 import android.content.Intent
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.collectAsState
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -70,8 +75,10 @@ class RingingActivity : ComponentActivity() {
 
         setContent {
             WakeMateTheme {
-                val scope = androidx.compose.runtime.rememberCoroutineScope()
-                var awake by remember { mutableStateOf(false) }
+                val active by AlarmPlaybackService.active.collectAsState()
+                androidx.compose.runtime.LaunchedEffect(active) {
+                    if (active != attemptId) finishAndRemoveTask()
+                }
                 // Loaded asynchronously, so "I'm awake" must stay disabled until the
                 // owner's confirmation preference is actually known: defaulting to
                 // "no puzzle needed" would let a tap bypass an enabled challenge.
@@ -83,30 +90,23 @@ class RingingActivity : ComponentActivity() {
                     authorityLoaded.value = true
                 }
 
-                val requireChallenge = authority.value?.requireConfirmation == true
+                val remote = sender == null
                 RingingScreen(
                     senderName = sender,
-                    requireChallenge = requireChallenge,
+                    remote = remote,
+                    requireChallenge = remote && authority.value?.requireConfirmation == true,
                     confirmationKnown = authorityLoaded.value,
-                    onStop = {
-                        AlarmPlaybackService.stop(this@RingingActivity)
-                        finishAndRemoveTask()
-                    },
-                    onAwake = {
-                        if (awake) return@RingingScreen
-                        awake = true
-                        scope.launch {
-                            val repository = application.wakeMate.container.repository
-                            val now = System.currentTimeMillis()
-                            repository.confirmAwake(sessionId, attemptId, now)
-                            repository.queueAck(sessionId, attemptId, "AWAKE_CONFIRMED", now, "owner_confirmed")
-                            AlarmPlaybackService.stop(this@RingingActivity)
-                            finishAndRemoveTask()
-                        }
-                    },
+                    onStop = { AlarmPlaybackService.stop(this@RingingActivity, attemptId) },
+                    onAwake = { AlarmPlaybackService.stop(this@RingingActivity, attemptId, awake = true) },
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        recreate()
     }
 
     companion object {
@@ -119,6 +119,7 @@ class RingingActivity : ComponentActivity() {
 @Composable
 private fun RingingScreen(
     senderName: String?,
+    remote: Boolean,
     requireChallenge: Boolean,
     confirmationKnown: Boolean,
     onStop: () -> Unit,
@@ -135,6 +136,9 @@ private fun RingingScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Ink)
+            .safeDrawingPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -143,7 +147,7 @@ private fun RingingScreen(
         Spacer(Modifier.height(8.dp))
         Text("Wake up!", color = Coral, fontSize = 32.sp, fontWeight = FontWeight.Bold)
         if (!senderName.isNullOrBlank()) {
-            Text("From $senderName", color = Color(0xFFCFC6D6), fontSize = 16.sp)
+            Text(senderName, color = Color(0xFFCFC6D6), fontSize = 16.sp)
         }
         Spacer(Modifier.height(32.dp))
 
@@ -159,6 +163,7 @@ private fun RingingScreen(
 
         Spacer(Modifier.height(20.dp))
 
+        if (!remote) return@Column
         if (requireChallenge) {
             Text(
                 "To confirm you are awake, answer $left + $right",
@@ -173,7 +178,11 @@ private fun RingingScreen(
                 },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
-                label = { Text("Answer") },
+                label = { Text("Answer", color = Color.White) },
+                colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White, unfocusedTextColor = Color.White,
+                    focusedBorderColor = Coral, unfocusedBorderColor = Color.LightGray,
+                ),
             )
             Spacer(Modifier.height(12.dp))
         }

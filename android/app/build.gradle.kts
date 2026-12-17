@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.net.URI
 
 plugins {
     alias(libs.plugins.android.application)
@@ -21,6 +22,16 @@ val keystoreProperties = Properties().apply {
     if (file.exists()) file.inputStream().use { load(it) }
 }
 
+// Allow only an origin, never userinfo, a path, query or a string injected into BuildConfig.
+val apiOrigin = providers.gradleProperty("wakemate.apiBaseUrl").orNull?.trim()?.trimEnd('/')
+    ?: "http://10.0.2.2:3000"
+val origin = URI(apiOrigin)
+require(origin.host != null && origin.userInfo == null && origin.path.isEmpty() &&
+    origin.query == null && origin.fragment == null && origin.port in -1..65535 &&
+    (origin.scheme == "https" || apiOrigin == "http://10.0.2.2:3000")) {
+    "wakemate.apiBaseUrl must be an HTTPS origin, e.g. https://your-app.vercel.app"
+}
+
 android {
     namespace = "app.wakemate.privatealarm"
     compileSdk = 35
@@ -34,11 +45,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
 
-        // The API origin. Defaults to the Android emulator loopback; override with
-        // -Pwakemate.apiBaseUrl=https://your-deployment.vercel.app
-        val apiBaseUrl = (project.findProperty("wakemate.apiBaseUrl") as String?)
-            ?: "http://10.0.2.2:3000"
-        buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
+        buildConfigField("String", "API_BASE_URL", "\"$apiOrigin\"")
     }
 
     signingConfigs {
@@ -89,15 +96,14 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
-    implementation(libs.androidx.lifecycle.service)
     implementation(libs.androidx.activity.compose)
+    // The legacy transitive Fragment 1.1.0 cannot dispatch Activity Result permissions.
+    implementation(libs.androidx.fragment)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material.icons)
-    implementation(libs.androidx.navigation.compose)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.coroutines.play.services)
     implementation(libs.kotlinx.serialization.json)
@@ -114,9 +120,18 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.truth)
-    testImplementation(libs.mockk)
-    testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.androidx.test.junit)
     androidTestImplementation(libs.androidx.test.runner)
-    androidTestImplementation(libs.androidx.espresso.core)
+}
+
+// Configuration-free debug builds are for local alarm checks only.
+// Never ship an unconfigured or unsigned receiver as a release.
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    doFirst {
+        check(origin.scheme == "https") { "Release needs -Pwakemate.apiBaseUrl=https://..." }
+        check(project.file("google-services.json").isFile) { "Release needs app/google-services.json" }
+        check(listOf("storeFile", "storePassword", "keyAlias", "keyPassword").all {
+            !keystoreProperties.getProperty(it).isNullOrBlank() && keystoreProperties.getProperty(it) != "CHANGE_ME"
+        }) { "Release needs a configured, private keystore.properties" }
+    }
 }

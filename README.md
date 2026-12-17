@@ -4,9 +4,10 @@ A private, consent-based remote wake-up alarm. An Android phone is the receiver:
 rings. An iPhone PWA is the controller: a trusted friend can ring it, inside the
 hours the owner allows, and see whether it actually started ringing.
 
-Nothing here is a mockup. The alarm audio, the authorization checks, the idempotency
-and the status reporting are real code. What has not been run is listed in
-[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) and labelled there.
+**Release status:** the [CI APK](docs/release.md) is for local checks only.
+Remote wake-ups require [private setup](docs/setup-checklist.md), a configured
+Android build and both phones online. See [what was actually tested](IMPLEMENTATION_STATUS.md).
+Keep a normal alarm as backup until real locked-phone tests pass.
 
 ## What is in the repository
 
@@ -43,31 +44,31 @@ the split and how to move it back.
 
 ## Local development
 
-Requirements: Node 22, npm 10, Java 11+ for the Firestore emulator. JDK 17, the
-Android SDK and Gradle 8.9 for the Android app (see `docs/install-android.md`).
+Use Node 22 and npm 10. CI uses Java 21 for the Firestore emulator, and
+JDK 17 plus the Android SDK for the receiver. Gradle 8.9 is pinned in the repo.
 
 ```bash
-npm ci                     # server + test tooling
-npm --prefix web ci        # web dependencies
-
-npm run typecheck          # tsc over server/ and api/
-npm test                   # backend unit tests
-npm run test:rules         # Firestore rules tests (needs the emulator)
-npm run build:web          # production PWA build
-
-npx vercel dev             # one API locally, with .env filled in from .env.example
+npm ci
+npm --prefix web ci
+npm run typecheck
+npm test
+npm run test:rules         # local Firestore emulator; no real account
+npm --prefix web test
+npm --prefix web run build
+(cd web && npx playwright install --with-deps webkit && WAKE_BROWSER=webkit npm run check:mobile)
+bash scripts/build-apk.sh debug   # see docs/install-android.md
 ```
 
-The API needs server-only environment variables; copy `.env.example` to `.env`.
-Never commit `.env`, `google-services.json`, `keystore.properties` or a service
-account.
+Run `bash scripts/verify-config.sh` after staging. Keep configuration private;
+never commit real environment files, Firebase credentials, keystores or APKs.
+The [test matrix](docs/test-matrix.md) explains what each check covers.
 
 ## Deploying
 
 Short version: create the Firebase project, deploy the rules and indexes, provision
 the two accounts, deploy the API and the PWA to Vercel, add the Vercel domain to the
-Firebase authorised domains, then build the Android app against that URL. Exact
-commands are in `docs/setup-firebase.md` and `docs/deployment.md`.
+Firebase authorised domains, then build the Android app against that URL. Use the
+[setup checklist](docs/setup-checklist.md) and [release gates](docs/release.md).
 
 ## What this product will not do
 
@@ -78,6 +79,7 @@ commands are in `docs/setup-firebase.md` and `docs/deployment.md`.
 
 ## Documentation
 
+- [Release gates and CI APK](docs/release.md)
 - [Architecture](docs/architecture.md)
 - [Setup checklist (start here)](docs/setup-checklist.md)
 - [Firebase setup](docs/setup-firebase.md)

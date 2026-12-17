@@ -49,6 +49,7 @@ describe('command payload', () => {
   it('expires commands at their stated instant', () => {
     const command = validateCommand(built);
     expect(isCommandExpired(command, 1797487229999)).toBe(false);
+    expect(isCommandExpired(command, 1797487230000)).toBe(true);
     expect(isCommandExpired(command, 1797487230001)).toBe(true);
   });
 

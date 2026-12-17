@@ -56,8 +56,14 @@ first terminal value wins and later events are ignored (`server/stateMachine.ts`
 
 ## Retention
 
-Sessions, attempts and outbox rows are operational data; the product promise is 30
-days. Firestore TTL can delete `invites`, `requestKeys` and `rateLimits`, but TTL is
-eventual: expiry is always enforced at read and dispatch time, never by deletion.
-TTL does not cascade into subcollections, so `sessions/{id}/attempts/*` needs its own
-cleanup if TTL is enabled. See `docs/troubleshooting.md` for the deletion script.
+Thirty days is an operational target, not an automatic Firestore purge. Command
+expiry is enforced at read and dispatch time; it does not depend on deletion.
+No TTL or cleanup scheduler is installed by CI. Do not enable billable features
+to address retention.
+
+The [operator tool](troubleshooting.md#outbox-retention) is limited to old
+dispatch records. It does **not** erase accounts or other operational history.
+Review retention separately for sessions, their nested attempts, session views,
+expired invites, request keys, rate limits, counters, and backups. Deleting a
+session alone does not remove its nested attempts. Use an explicit data-deletion
+procedure for account removal.

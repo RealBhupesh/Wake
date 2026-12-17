@@ -3,6 +3,7 @@ package app.wakemate.privatealarm.network
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 val apiJson: Json = Json {
     ignoreUnknownKeys = true
     explicitNulls = false
@@ -34,6 +35,24 @@ data class ReadinessPayload(
     val fullScreen: Boolean,
     val exactAlarm: Boolean,
     val dndAllowsAlarms: Boolean = false,
+    val alarmVolumeAudible: Boolean = false,
+) {
+    val ready: Boolean get() = notifications && foregroundService && dndAllowsAlarms && alarmVolumeAudible
+}
+
+@Serializable
+data class ReadinessResult(
+    val ready: Boolean,
+    val stalePolicy: Boolean,
+    val policyRevision: Int,
+    val armed: Boolean,
+)
+
+@Serializable
+data class UnregisterResult(
+    val deviceId: String,
+    val policyRevision: Int,
+    val armed: Boolean,
 )
 
 @Serializable

@@ -3,7 +3,11 @@ web/node_modules/
 web/dist/
 web/dist-preview/
 web/.vite/
-lib/
+/lib/
+android/keystore.properties
+.firebaserc
+service-account*.json
+*-firebase-adminsdk-*.json
 *.log
 .env
 .env.*
@@ -16,6 +20,9 @@ ui-debug.log
 *.keystore
 android/local.properties
 android/.gradle/
+android/.kotlin/
+*.apk
+*.aab
 android/app/build/
 android/build/
 android/app/google-services.json

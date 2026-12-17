@@ -1,6 +1,6 @@
 import type { Firestore } from 'firebase-admin/firestore';
 import { PATHS } from './config';
-import { DispatchDeps, dispatchAttempt } from './dispatch';
+import { claimForDispatch, DispatchDeps, dispatchAttempt } from './dispatch';
 import { DocData, asNumber } from './store';
 
 export interface ReconcileDeps {
@@ -43,14 +43,10 @@ export async function reconcileOutbox(deps: ReconcileDeps, limit = 20): Promise<
   for (const doc of stale.docs) {
     const data = doc.data() as DocData;
     const attemptId = String(data.attemptId ?? doc.id);
-    const sessionId = String(data.sessionId ?? '');
-    await doc.ref.set({ status: 'EXPIRED', leaseUntilMs: 0, updatedAtMs: nowMs }, { merge: true });
-    if (sessionId) {
-      await deps.db
-        .doc(`${PATHS.sessions}/${sessionId}/${PATHS.attempts}/${attemptId}`)
-        .set({ dispatchStatus: 'EXPIRED', updatedAtMs: nowMs }, { merge: true });
-    }
-    expired += 1;
+    // A transport success may have committed since the query. Re-read the
+    // lease inside the transaction; never overwrite an already-accepted row.
+    const result = await deps.dispatch.tx.run(store => claimForDispatch(store, attemptId, nowMs));
+    if (result.kind === 'skip' && result.reason === 'EXPIRED') expired += 1;
   }
 
   const results: ReconcileResult['results'] = [];

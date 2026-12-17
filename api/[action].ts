@@ -9,7 +9,7 @@ import { handleRequest } from '../server/router';
  */
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   const raw = req.query.action;
-  const action = Array.isArray(raw) ? (raw[0] ?? '') : String(raw ?? '');
+  const action = typeof raw === 'string' ? raw : '';
 
   try {
     const result = await handleRequest(
@@ -28,10 +28,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         allowedOrigins: allowedOrigins(),
       },
       {
-        method: req.method ?? 'POST',
+        method: req.method ?? '',
         action,
-        origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+        origin: Array.isArray(req.headers.origin) ? '' : req.headers.origin,
         authorization: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+        contentType: req.headers['content-type'] ?? '',
+        contentLength: req.headers['content-length'],
         body: req.body,
       },
     );

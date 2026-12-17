@@ -13,7 +13,7 @@ import java.time.ZonedDateTime
 
 class RemoteCommandValidatorTest {
 
-    private val now = 1_797_487_200_000L
+    private val now = istInstant(2026, 12, 17, 6, 0)
 
     private val validPayload = mapOf(
         "v" to "1",
@@ -96,7 +96,10 @@ class RemoteCommandValidatorTest {
         val command = parsed()
         assertThat(RemoteCommandValidator.authorize(command, authority, istInstant(2026, 12, 17, 6, 0)))
             .isInstanceOf(CommandCheck.Accepted::class.java)
-        val rejected = RemoteCommandValidator.authorize(command, authority, istInstant(2026, 12, 17, 3, 0))
+        val outside = istInstant(2026, 12, 17, 3, 0)
+        val rejected = RemoteCommandValidator.authorize(
+            command.copy(issuedAtMs = outside, expiresAtMs = outside + 30_000), authority, outside,
+        )
         assertThat((rejected as CommandCheck.Rejected).reason).isEqualTo("outside_window")
     }
 
@@ -119,6 +122,32 @@ class RemoteCommandValidatorTest {
         assertThat(local.hour).isEqualTo(6)
         assertThat(local.minute).isEqualTo(5)
         assertThat(NextOccurrence.next(now, 6 * 60 + 5, emptySet(), "Asia/Kolkata")).isNull()
+    }
+
+    @Test
+    fun strictWireFormatAndSafetyCaps() {
+        for ((key, value) in mapOf(
+            "unexpected" to "local-test", "attemptId" to "local-test", "pairEpoch" to "0",
+            "policyRevision" to "+8", "sequence" to "6", "maxRingSeconds" to "01",
+            "registrationEpoch" to "-1", "expiresAtMs" to (now + 30_001).toString(),
+        )) {
+            assertThat(RemoteCommandValidator.parse(validPayload + (key to value)))
+                .isInstanceOf(CommandCheck.Rejected::class.java)
+        }
+        val command = parsed()
+        assertThat(reason(command, authority.copy(maxRingSeconds = 45))).isEqualTo("duration_not_allowed")
+        assertThat(reason(command, authority, command.expiresAtMs)).isEqualTo("expired")
+        assertThat(reason(command, authority, now - 5_001)).isEqualTo("issued_in_future")
+        assertThat(reason(command.copy(maxRingSeconds = 10), authority, now + 10_000)).isEqualTo("expired")
+        assertThat(RemoteCommandValidator.remainingMillis(command, now + 10_000)).isEqualTo(80_000L)
+        assertThat(RemoteCommandValidator.remainingMillis(command, now - 100)).isEqualTo(90_000L)
+    }
+
+    @Test
+    fun awakeWindowKeepsItsStartDateOverMidnight() {
+        val night = authority.copy(startMinute = 22 * 60, endMinute = 6 * 60)
+        assertThat(RemoteCommandValidator.windowKey(night, istInstant(2026, 12, 18, 1, 0))).isEqualTo("2026-12-17")
+        assertThat(RemoteCommandValidator.windowKey(night, istInstant(2026, 12, 18, 6, 0))).isNull()
     }
 
     private fun istInstant(year: Int, month: Int, day: Int, hour: Int, minute: Int): Long =

@@ -21,7 +21,8 @@ export function firestoreTxStore(db: Firestore, tx: Transaction): TxStore {
       return snapshot.exists ? (snapshot.data() as DocData) : null;
     },
     set(path: string, data: DocData, options?: { merge?: boolean }): void {
-      tx.set(ref(path), data, options ?? {});
+      if (options?.merge) tx.set(ref(path), data, { merge: true });
+      else tx.set(ref(path), data);
     },
     update(path: string, data: DocData): void {
       tx.update(ref(path), data);

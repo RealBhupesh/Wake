@@ -1,6 +1,5 @@
 package app.wakemate.privatealarm.alarms
 
-import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -12,7 +11,6 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import app.wakemate.privatealarm.app.wakeMate
 import kotlinx.coroutines.CoroutineScope
@@ -30,161 +28,167 @@ import kotlinx.coroutines.launch
  */
 class AlarmPlaybackService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // All slot changes, including Stop, execute on the main looper. I/O suspends;
+    // a stop delivered while authorization is suspended cancels startup.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val player = AlarmTonePlayer()
-    private var timeoutJob: Job? = null
+    private val container get() = application.wakeMate.container
+    private val repository get() = container.repository
+    private var startup: Job? = null
+    private var watchdog: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var sessionId: String = ""
-    private var attemptId: String = ""
     private var focusRequest: AudioFocusRequest? = null
+    private var ending = false
+    private var source: String? = null
+    private var latestStart = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> stopAlarm(STOPPED, "local_stop")
-            ACTION_SNOOZE -> stopAlarm(STOPPED, "local_snooze")
-            ACTION_AWAKE -> confirmAwake()
-            ACTION_START -> startAlarm(intent)
-            else -> {
-                // Unknown action: refuse to do anything.
-                stopSelf()
+        latestStart = startId
+        val action = intent?.action
+        val id = intent?.getStringExtra(EXTRA_ATTEMPT_ID)
+        val session = intent?.getStringExtra(EXTRA_SESSION_ID)
+        val active = activeId.value
+        when {
+            action == ACTION_STOP || action == ACTION_AWAKE -> {
+                if (active != null && id == active) {
+                    val awake = action == ACTION_AWAKE && source == ACTION_START
+                    finish(if (awake) "AWAKE_CONFIRMED" else "STOPPED", if (awake) "owner_confirmed" else "local_stop")
+                } else if (active == null && !ending) stopSelf(startId)
             }
+            action !in setOf(ACTION_TEST, ACTION_FALLBACK, ACTION_START) || id.isNullOrBlank() || session.isNullOrBlank() ->
+                if (active == null && !ending) stopSelf(startId)
+            active != null || ending -> {
+                if (action == ACTION_START && id != active) record(id, "FAILED", "already_ringing")
+            }
+            else -> startAlarm(checkNotNull(action), id, session)
         }
         return START_NOT_STICKY
     }
 
-    private fun startAlarm(intent: Intent) {
-        sessionId = intent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
-        attemptId = intent.getStringExtra(EXTRA_ATTEMPT_ID).orEmpty()
-        val senderName = intent.getStringExtra(EXTRA_SENDER)
-        val requestedSeconds = intent.getIntExtra(EXTRA_RING_SECONDS, 90)
-
-        if (attemptId.isBlank() || sessionId.isBlank()) {
-            stopSelf()
-            return
+    private fun startAlarm(action: String, id: String, session: String) {
+        source = action
+        activeId.value = id
+        val label = when (action) {
+            ACTION_TEST -> "Test alarm"
+            ACTION_FALLBACK -> "Local backup"
+            else -> null
         }
-        if (activeAttemptId != null && activeAttemptId != attemptId) {
-            // One playback instance: a second, unrelated alarm never stacks audio.
-            stopSelf()
-            return
-        }
-        activeAttemptId = attemptId
-
-        val notification = AlarmNotifications.alarmNotification(this, sessionId, attemptId, senderName)
         try {
+            val notification = AlarmNotifications.alarmNotification(this, session, id, label)
             ServiceCompat.startForeground(
-                this,
-                AlarmNotifications.NOTIFICATION_ALARM,
-                notification,
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                } else {
-                    0
-                },
+                this, AlarmNotifications.NOTIFICATION_ALARM, notification,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
             )
         } catch (error: Exception) {
-            activeAttemptId = null
+            finish("FAILED", "foreground_service_failed")
             AlarmNotifications.degraded(this, "Android refused to start the alarm service.")
-            stopSelf()
             return
         }
 
-        val repository = application.wakeMate.container.repository
-        scope.launch {
-            val authority = repository.localAuthority()
-            val now = System.currentTimeMillis()
-            val stillAllowed = authority.armed &&
-                !authority.remoteBlockedLocally &&
-                RemoteCommandValidator.isWithinWindow(authority, now)
-            if (!stillAllowed) {
-                repository.finishAttempt(attemptId, "REJECTED", "authority_changed", now)
-                repository.queueAck(sessionId, attemptId, "REJECTED", now, "authority_changed")
-                stopAlarmInternal()
-                return@launch
-            }
-
-            val audioManager = getSystemService(AudioManager::class.java)
-            val silent = audioManager != null && AlarmTonePlayer.alarmVolumeIsZero(audioManager)
-            val dndActive = isDndActive()
-            // Take transient focus so music ducks or pauses instead of playing over
-            // the alarm. Failure is not fatal: the alarm still plays.
-            requestFocus()
-            if (!player.start()) {
-                repository.finishAttempt(attemptId, "FAILED", "player_start_failed", now)
-                repository.queueAck(sessionId, attemptId, "FAILED", now, "player_start_failed")
-                AlarmNotifications.degraded(this@AlarmPlaybackService, "The alarm tone could not start.")
-                stopAlarmInternal()
-                return@launch
-            }
-
-            acquireWakeLock()
-            repository.markRinging(attemptId, now)
-            val reason = when {
-                silent -> "alarm_volume_zero"
-                dndActive -> "dnd_active"
-                else -> "player_started"
-            }
-            repository.queueAck(sessionId, attemptId, "RINGING", now, reason)
-            // The full-screen intent on the alarm notification is the supported way
-            // to raise the lock-screen UI. Starting an activity directly from a
-            // background service is blocked on Android 10+, so it is not attempted.
-
-            val seconds = requestedSeconds.coerceIn(1, 90)
-            timeoutJob?.cancel()
-            timeoutJob = scope.launch {
-                val started = SystemClock.elapsedRealtime()
-                while (SystemClock.elapsedRealtime() - started < seconds * 1000L) {
-                    delay(500)
-                    val current = repository.localAuthority()
-                    if (!current.armed || current.remoteBlockedLocally) {
-                        stopAlarm(STOPPED, "disarmed")
-                        return@launch
+        startup = scope.launch {
+            try {
+                val settings = container.prefs.snapshot()
+                val command = if (action == ACTION_START) repository.commandForPlayback(session, id) else null
+                val time = System.currentTimeMillis()
+                val duration = when (action) {
+                    ACTION_TEST -> 5_000L
+                    ACTION_FALLBACK -> {
+                        if (!settings.fallbackEnabled || settings.awakeWindow == session) 0L
+                        else settings.maxRingSeconds.coerceIn(1, 90) * 1_000L
+                    }
+                    else -> if (command != null && time < command.expiresAtMs)
+                        RemoteCommandValidator.remainingMillis(command, time) else 0L
+                }
+                if (duration <= 0L) {
+                    finish("REJECTED", "authority_changed")
+                    return@launch
+                }
+                val readiness = AlarmReadiness.read(this@AlarmPlaybackService)
+                val blocked = when {
+                    !readiness.notifications -> "notifications_blocked"
+                    !readiness.alarmVolumeAudible -> "alarm_volume_zero"
+                    !readiness.dndAllowsAlarms -> "dnd_active"
+                    else -> null
+                }
+                if (blocked != null) {
+                    finish("FAILED", blocked)
+                    AlarmNotifications.degraded(this@AlarmPlaybackService, "Check notifications, alarm volume and Do Not Disturb.")
+                    return@launch
+                }
+                requestFocus()
+                acquireWakeLock()
+                val deadline = SystemClock.elapsedRealtime() + duration
+                val started = player.start(
+                    onAudioWritten = {
+                        scope.launch {
+                            if (command != null && activeId.value == id) record(id, "RINGING", "player_started")
+                        }
+                    },
+                    onFailure = { scope.launch { if (activeId.value == id) finish("FAILED", "audio_write_failed") } },
+                )
+                if (!started) {
+                    finish("FAILED", "player_start_failed")
+                    AlarmNotifications.degraded(this@AlarmPlaybackService, "The alarm tone could not start.")
+                    return@launch
+                }
+                // Independent of storage, network, and wall clock changes.
+                watchdog = scope.launch {
+                    delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                    if (activeId.value == id) finish("TIMED_OUT", "timeout")
+                }
+                if (action != ACTION_TEST) {
+                    while (activeId.value == id) {
+                        val current = container.prefs.snapshot()
+                        if (command != null) {
+                            val authority = with(repository) { current.local() }
+                            val now = System.currentTimeMillis()
+                            if (!authority.armed || authority.remoteBlockedLocally || authority.deviceId != command.deviceId ||
+                                authority.registrationEpoch != command.registrationEpoch || authority.pairId != command.pairId ||
+                                authority.pairEpoch != command.pairEpoch || authority.policyRevision != command.policyRevision ||
+                                !RemoteCommandValidator.isWithinWindow(authority, now)) {
+                                finish("STOPPED", "disarmed")
+                                return@launch
+                            }
+                        } else if (!current.fallbackEnabled) {
+                            finish("STOPPED", "backup_disabled")
+                            return@launch
+                        }
+                        delay(250)
                     }
                 }
-                stopAlarm(TIMED_OUT, "timeout")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                finish("FAILED", "playback_error")
             }
         }
     }
 
-    private fun confirmAwake() {
-        val repository = application.wakeMate.container.repository
-        val now = System.currentTimeMillis()
-        scope.launch {
-            repository.confirmAwake(sessionId, attemptId, now)
-            repository.queueAck(sessionId, attemptId, "AWAKE_CONFIRMED", now, "owner_confirmed")
-            stopAlarmInternal()
-        }
+    private fun record(id: String, type: String, reason: String) {
+        scope.launch { runCatching { repository.transition(id, type, reason) } }
     }
 
-    private fun stopAlarm(state: String, reason: String) {
-        val repository = application.wakeMate.container.repository
-        val now = System.currentTimeMillis()
-        scope.launch {
-            if (attemptId.isNotBlank()) {
-                repository.finishAttempt(attemptId, state, reason, now)
-                repository.queueAck(sessionId, attemptId, state, now, reason)
-            }
-            stopAlarmInternal()
-        }
-    }
-
-    private fun stopAlarmInternal() {
-        timeoutJob?.cancel()
+    private fun silence() {
+        watchdog?.cancel()
+        startup?.cancel()
         player.stop()
-        abandonFocus()
+        runCatching { abandonFocus() }
         releaseWakeLock()
-        activeAttemptId = null
-        runCatching {
-            NotificationManagerCompat.from(this).cancel(AlarmNotifications.NOTIFICATION_ALARM)
-        }
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        activeId.value = null
     }
 
-    private fun isDndActive(): Boolean {
-        val manager = getSystemService(NotificationManager::class.java) ?: return false
-        return manager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+    private fun finish(type: String, reason: String) {
+        val id = activeId.value ?: return
+        ending = true
+        silence()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        scope.launch {
+            if (source == ACTION_START) runCatching { repository.transition(id, type, reason) }
+            ending = false
+            stopSelf(latestStart)
+        }
     }
 
     private fun requestFocus() {
@@ -234,35 +238,41 @@ class AlarmPlaybackService : Service() {
     }
 
     override fun onDestroy() {
-        timeoutJob?.cancel()
-        player.stop()
-        abandonFocus()
-        releaseWakeLock()
-        if (activeAttemptId == attemptId) activeAttemptId = null
+        val id = activeId.value
+        silence()
         scope.cancel()
+        if (id != null && source == ACTION_START) {
+            val repo = repository
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { repo.transition(id, "INTERRUPTED", "service_destroyed") }
+            }
+        }
         super.onDestroy()
     }
 
     companion object {
         const val ACTION_START = "app.wakemate.alarm.START"
+        const val ACTION_TEST = "app.wakemate.alarm.TEST"
+        const val ACTION_FALLBACK = "app.wakemate.alarm.BACKUP"
         const val ACTION_STOP = "app.wakemate.alarm.STOP"
-        const val ACTION_SNOOZE = "app.wakemate.alarm.SNOOZE"
         const val ACTION_AWAKE = "app.wakemate.alarm.AWAKE"
         const val EXTRA_SESSION_ID = "session_id"
         const val EXTRA_ATTEMPT_ID = "attempt_id"
-        const val EXTRA_SENDER = "sender"
-        const val EXTRA_RING_SECONDS = "ring_seconds"
 
-        const val STOPPED = "STOPPED"
-        const val TIMED_OUT = "TIMED_OUT"
+        private val activeId = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+        val active: kotlinx.coroutines.flow.StateFlow<String?> = activeId
 
-        @Volatile private var activeAttemptId: String? = null
+        fun isRinging(): Boolean = activeId.value != null
 
-        fun isRinging(): Boolean = activeAttemptId != null
-
-        fun stop(context: Context) {
-            val intent = Intent(context, AlarmPlaybackService::class.java).apply { action = ACTION_STOP }
-            runCatching { context.startService(intent) }
+        fun stop(context: Context, attempt: String? = activeId.value, awake: Boolean = false) {
+            if (attempt == null || attempt != activeId.value) return
+            val intent = Intent(context, AlarmPlaybackService::class.java).apply {
+                action = if (awake) ACTION_AWAKE else ACTION_STOP
+                putExtra(EXTRA_ATTEMPT_ID, attempt)
+            }
+            runCatching { context.startService(intent) }.onFailure {
+                if (attempt == activeId.value) context.stopService(intent)
+            }
         }
     }
 }

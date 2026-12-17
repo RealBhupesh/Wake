@@ -1,10 +1,10 @@
 export interface DeviceView {
-  deviceId: string;
+  deviceId?: string;
   enabled: boolean;
   ready: boolean;
-  readiness: Record<string, boolean>;
-  appVersion: string;
-  registrationEpoch: number;
+  readiness?: Record<string, boolean>;
+  appVersion?: string;
+  registrationEpoch?: number;
   lastContactAtMs: number | null;
   fcmTokenValid: boolean;
 }
@@ -14,6 +14,7 @@ export interface AttemptView {
   sequence: number;
   dispatchStatus: string;
   deviceStatus: string;
+  ringSeconds?: number;
   requestedAtMs: number;
   expiresAtMs: number;
   startedAtMs: number | null;
@@ -22,6 +23,7 @@ export interface AttemptView {
 }
 
 export interface SessionView {
+  updatedAtMs?: number;
   sessionId: string;
   status: string;
   attemptCount: number;
@@ -57,6 +59,7 @@ export interface MyState {
     requireConfirmation: boolean;
     localRepeatEnabled: boolean;
     maxRingSeconds: number;
+    remainingAttemptsToday?: number;
     pendingPairId: string | null;
     device: DeviceView | null;
   } | null;
