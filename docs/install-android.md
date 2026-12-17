@@ -3,7 +3,8 @@
 Choose the build before installing:
 
 - **Local debug** from [CI](release.md): tests the receiver UI and local alarm. It has no Firebase Android registration or deployed API. It cannot receive a remote wake.
-- **Connected debug**: built locally with the Firebase Android configuration and the deployed API origin. Use it for initial tests, not distribution.
+- **Connected debug**: built locally with the Firebase Android configuration and the deployed API origin. Use the explicit connected-debug mode for initial
+  tests, not distribution.
 - **Signed release**: same project and origin, owner-controlled key and release checks. Only the [device test](iqoo-device-test.md) establishes what happens on the locked phone.
 
 ## Build
@@ -21,10 +22,21 @@ Use the stable HTTPS API origin, **not** a URL ending in `/api`:
 
 ```bash
 export WAKEMATE_API_BASE_URL_ANDROID=https://your-app.vercel.app
-bash scripts/build-apk.sh debug
+export WAKEMATE_FIREBASE_PROJECT_ID_ANDROID=your-project-id
+export WAKEMATE_FIREBASE_APP_ID_ANDROID=1:123456789:android:0123456789abcdef
+bash scripts/build-apk.sh connected-debug
 ```
 
-Both variants accept this variable; `WAKEMATE_API_BASE_URL` is the fallback.
+Use Node 22 for connected-debug. Copy the **Project ID** and the Android
+**App ID** from Firebase Project settings, not the web App ID, package name, or
+an Admin credential. The preflight checks the origin's form and that the app,
+package and project in the client file match those IDs. It fails before Gradle
+if configuration is incomplete or mismatched; it neither contacts the origin
+nor checks what the deployed server or sender actually uses. The result is still
+the debug APK, not an owner-signed release or proof that the phone rang.
+
+All variants accept the origin variable; `WAKEMATE_API_BASE_URL` is the fallback.
+The existing `debug` command still allows local-only builds.
 The Gradle equivalent is `-Pwakemate.apiBaseUrl=https://your-app.vercel.app`.
 The default emulator address `http://10.0.2.2:3000` is not a phone deployment.
 The script reads **exported shell variables**, not a dotenv file.

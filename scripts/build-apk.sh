@@ -4,9 +4,15 @@ set -euo pipefail
 cd "$(dirname "$0")/../android"
 
 die() { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
-variant=${1:-debug}
-[[ $# -le 1 && ( "$variant" == debug || "$variant" == release ) ]] ||
-  die 'Usage: bash scripts/build-apk.sh [debug|release]'
+mode=${1:-debug}
+[[ $# -le 1 && ( "$mode" == debug || "$mode" == connected-debug || "$mode" == release ) ]] ||
+  die 'Usage: bash scripts/build-apk.sh [debug|connected-debug|release]'
+variant=$mode
+if [[ "$mode" == connected-debug ]]; then
+  variant=debug
+  command -v node >/dev/null || die 'Connected debug preflight needs Node 22.'
+  node ../scripts/check-connected-debug.mjs
+fi
 [[ -f gradlew && -f gradle/wrapper/gradle-wrapper.jar ]] || die 'Missing committed Gradle wrapper.'
 
 # Accept the Android-specific setting from .env.example or the shared shell setting.
